@@ -14,3 +14,7 @@ build/
 *.egg-info/
 .coverage
 htmlcov/
+
+# Key material (repo standard B6)
+*.key
+*.pem
