@@ -111,5 +111,8 @@ source = ["."]
 omit = ["tests/*", "venv/*", "*/site-packages/*"]
 
 [tool.coverage.report]
-fail_under = 80
+# Coverage floor. Measured 92.50% on 2026-12-16 (326 tests, Python 3.13, `pytest --cov=.`
+# as ci.yml's test job runs it); the floor is that total rounded down. Raise it when
+# coverage rises. Lower it only with a dated reason in this block.
+fail_under = 92
 show_missing = true

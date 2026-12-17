@@ -4,6 +4,30 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **Secret scanning in CI** (`.github/workflows/secret-scan.yml`, repo standard B14). gitleaks
+  8.30.1, pinned by version and SHA-256, scans the full history of every branch on push to
+  main, on each PR and weekly. `tests/check_gitleaks_gate.py` runs first and fails the job
+  unless the scan's `--log-opts` is exactly `--all --full-history -m`, `.gitleaks.toml`
+  loads the default rules and exempts nothing outside exact listed fixtures, and every
+  planted synthetic credential (in history only, under `tests/`, in a merge resolution, and one per homelab rule)
+  turns the scan red while the real tree stays green.
+- **CodeQL** (`codeql.yml`, F3) for `python` and `actions`, `security-and-quality`, weekly
+  as well; **OSSF Scorecard** (`scorecard.yml`, F4), results published; **CODEOWNERS** (F2).
+- **Dependabot** (`.github/dependabot.yml`, F11/F10): `uv` (pyproject.toml and uv.lock
+  together; dev tools grouped by name; majors ignored, as fastmcp and mcp are capped) and
+  `github-actions` (codeql-action's three subpaths move as one group). Explicit PR limits.
+- `.gitignore` covers `*.key` and `*.pem` (B6).
+- **`.gitleaks.toml` no longer exempts default-rule findings.** Its global allowlist covered
+  every rule and held `\$\{.*\}`, which excused a private key whose body contained `${`
+  (measured, gitleaks 8.30.1). The placeholder allowlist now applies to the three homelab
+  rules only (`targetRules`), and the `${…}` entry is gone.
+- `release.yml` has a top-level `permissions: contents: read` (F6); its job keeps
+  `contents: write`.
+- Coverage floor raised from 80 to 92, the total measured on 2026-12-16 (92.50%) rounded
+  down, with the measurement and date recorded above `fail_under` (F8).
+
 ## [0.7.2] — 2026-11-15
 
 Dependency release. No application code changed.
