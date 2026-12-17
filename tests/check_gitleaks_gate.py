@@ -9,14 +9,18 @@ green tick alone, which is how gates ship inert.
 So this runs the gate TWO-SIDED, after checking the two things it reads:
 
   inputs   secret-scan.yml must fetch every PR head and run exactly one scan
-           command, EXPECTED_SCAN, with no GITLEAKS_* variable or working-directory;
-           .gitleaks.toml must hold only shapes check_config knows: the default rules,
-           none disabled or redefined, and allowlists scoped to this repo's own rules or
-           in one of two exact-value forms (a fixture under tests/, a rotated value in
-           the commits that hold it); and the scanned tree must choose no suppression of
-           its own: no inline allow marker in history, no .gitleaksignore (workflow_scan,
-           check_config, check_suppressions). Each check first runs over a table of
-           inputs it must reject (self_test), so a check that stopped rejecting is seen.
+           command, EXPECTED_SCAN; .gitleaks.toml must hold only shapes check_config
+           knows: the default rules, none disabled or redefined, and allowlists scoped to
+           this repo's own rules or in one of two exact-value forms (a fixture under
+           tests/, a rotated value in the commits that hold it); and the scanned tree must
+           choose no suppression of its own: no inline allow marker in history, no
+           .gitleaksignore (workflow_scan, check_config, check_suppressions). A path git
+           diffs as binary (a -diff or binary attribute, a NUL byte) is a third one, closed
+           in the scan itself: --text in EXPECTED_LOG_OPTS. workflow_scan and check_config
+           first run over a table of inputs each must reject (self_test), so one that
+           stopped rejecting is seen. Outside the scan step, workflow_scan is a text check
+           of plain spellings (see its docstring): it catches an accidental edit, not one
+           made to get past it, which could as easily delete the probe step.
   planted  a synthetic credential is committed into a throwaway copy — gitleaks must
            exit with LEAK_EXIT specifically, NOT merely non-zero: gitleaks uses 1 for
            an operational error, so "non-zero" would accept a scan that broke before
@@ -84,7 +88,8 @@ LISTED_FIXTURES: tuple[str, ...] = ()
 
 # A credential that reached history is rotated first, then recorded in .gitleaks.toml as a
 # rotated value: one [[allowlists]] entry with condition AND, regexTarget secret, the full
-# SHAs of the commits that hold it, and one anchored literal regex, ^<re.escape(value)>$.
+# SHAs of the commits that hold it, and one anchored literal regex, ^<re.escape(value)>$
+# (a newline, tab or CR may be written \n, \t, \r, so a private key fits on one TOML line).
 # Nothing is listed here for it: the probe reads the value back from the regex and plants
 # it on a fresh commit, where it must still be reported.
 
@@ -139,12 +144,15 @@ SKIP = shutil.ignore_patterns(
 #   malformed --config    -> 1
 LEAK_EXIT = 42
 
-# EXACTLY gitleaks' default history walk plus -m. Anything else narrows the scan:
-# --since, --max-count or --first-parent each leave history unread and still exit 0 on
-# it, and without -m git log prints no diff for a merge commit, so a line that exists
-# only in a hand-resolved conflict is never scanned. Compared as a token list, not a
-# substring or "contains -m" (vikunja#1729: the narrowing options above passed that).
-EXPECTED_LOG_OPTS = ["--all", "--full-history", "-m"]
+# EXACTLY gitleaks' default history walk plus -m and --text. Anything else narrows the
+# scan: --since, --max-count or --first-parent each leave history unread and still exit 0
+# on it, and without -m git log prints no diff for a merge commit, so a line that exists
+# only in a hand-resolved conflict is never scanned. Without --text, git prints "Binary
+# files differ" for a path the checkout's .gitattributes marks -diff or binary, or a file
+# holding a NUL byte, and gitleaks never sees its lines (measured with 8.30.1: each exits
+# 0 without --text and 42 with it). Compared as a token list, not a substring or
+# "contains -m" (vikunja#1729: the narrowing options above passed that).
+EXPECTED_LOG_OPTS = ["--all", "--full-history", "-m", "--text"]
 
 # The WHOLE scan command in secret-scan.yml's "Scan full history" step, as shlex reads it.
 # Comparing only --log-opts proved the probe's own copy of everything else: --config,
@@ -176,7 +184,7 @@ SCAN_STEP_BODY = [
     "run: |",
     "set +e",
     "gitleaks detect --source . --redact --no-banner --exit-code 42 \\",
-    '--log-opts="--all --full-history -m"',
+    '--log-opts="--all --full-history -m --text"',
     "code=$?",
     'case "$code" in',
     '0)  echo "clean: no secrets found in history" ;;',
@@ -200,8 +208,15 @@ def workflow_scan(text: str) -> list[str]:
 
     gitleaks takes its config from GITLEAKS_CONFIG / GITLEAKS_CONFIG_TOML ahead of
     .gitleaks.toml (measured with 8.30.1: a GITLEAKS_CONFIG_TOML that disables a rule turns
-    exit 42 into 0 with the command line unchanged). Any GITLEAKS_ name is refused, set in
-    an env: block or written to $GITHUB_ENV. working-directory would move --source.
+    exit 42 into 0 with the command line unchanged). working-directory would move --source.
+
+    The scan step's body is compared exactly. The rest of the workflow is checked as text,
+    line by line: a line holding GITLEAKS_ or working-directory, or an unquoted if,
+    continue-on-error or shell key, is refused. Spellings that are not plain text get past
+    it: a quoted key ("if": false), a variable name assembled in shell and written to
+    $GITHUB_ENV, BASH_ENV, a $GITHUB_PATH entry, a GIT_* variable, a step between the probe
+    and the scan. Each is a deliberate edit, by someone who could delete the probe step
+    instead; the gate is not a required check (vikunja#988, vikunja#1102).
     """
     lines = _code_lines(text)
     problems = []
@@ -265,7 +280,9 @@ _SHA = re.compile(r"[0-9a-f]{40}")
 
 
 def _gitleaks_env() -> dict[str, str]:
-    """This environment without GITLEAKS_*: CI sets none (workflow_scan), so neither may we."""
+    """This environment without GITLEAKS_*, so a variable in a local shell cannot change
+    the probe's result. CI's scan step inherits the job's environment, which workflow_scan
+    checks only as text: a GITLEAKS_* name it cannot see reaches the scan, not the probe."""
     return {k: v for k, v in os.environ.items() if not k.startswith("GITLEAKS_")}
 
 
@@ -306,9 +323,21 @@ def _anchored(regexes: object) -> bool:
     )
 
 
+_CONTROL = {"n": "\n", "t": "\t", "r": "\r"}
+
+
 def _literal(regex: str) -> str:
-    """The value an anchored, regex-escaped literal matches: ^<re.escape(value)>$."""
-    return re.sub(r"\\(.)", r"\1", regex[1:-1])
+    """The value an anchored, regex-escaped literal matches: ^<re.escape(value)>$, with
+    \\n, \\t and \\r read as the characters they stand for."""
+    return re.sub(r"\\(.)", lambda m: _CONTROL.get(m[1], m[1]), regex[1:-1], flags=re.S)
+
+
+def _is_literal(regex: str) -> bool:
+    """True if `regex` is exactly ^<value>$ for one value, escaped as re.escape escapes it
+    (newline, tab and CR either as re.escape leaves them or written \\n, \\t, \\r)."""
+    escaped = re.escape(_literal(regex))
+    one_line = re.sub(r"\\([\n\t\r])", lambda m: "\\" + "ntr"["\n\t\r".index(m[1])], escaped)
+    return regex[1:-1] in (escaped, one_line)
 
 
 def rotated_values(cfg: dict) -> list[str]:
@@ -321,7 +350,7 @@ def rotated_values(cfg: dict) -> list[str]:
     ]
 
 
-def check_config(text: str) -> list[str]:
+def check_config(text: str, listed: tuple[str, ...] = LISTED_FIXTURES) -> list[str]:
     """Problems with .gitleaks.toml that would let a default-rule finding through.
 
     The shapes it accepts, not a list of bad ones: a blocklist missed disabledRules, a
@@ -386,7 +415,7 @@ def check_config(text: str) -> list[str]:
                     f"{where} is not the rotated-value form (condition AND, regexTarget "
                     "secret, full 40-hex commits, anchored literal regexes, nothing else)"
                 )
-            elif any(re.escape(_literal(r)) != r[1:-1] for r in regexes):
+            elif not all(_is_literal(r) for r in regexes):
                 problems.append(f"{where} regexes must each be one exact value, regex-escaped")
             continue
         if not (
@@ -400,21 +429,49 @@ def check_config(text: str) -> list[str]:
                 "(condition AND, regexTarget secret, paths ['^tests/'], anchored regexes)"
             )
             continue
+        # A pattern that matches the listed value would exempt every token it matches.
+        if not all(_is_literal(r) for r in regexes):
+            problems.append(f"{where} regexes must each be one exact value, regex-escaped")
+            continue
         fixtures.extend(regexes)
     # vikunja#1728: a LISTED_FIXTURES value the config no longer lists is planted, found,
     # and reported as "not exempt outside tests/", which proves nothing about the scoping.
-    for value in LISTED_FIXTURES:
+    for value in listed:
         if not any(re.fullmatch(r, value) for r in fixtures):
             problems.append(f"listed fixture {value[:8]}... matches no fixture regex in the config")
     for regex in fixtures:
-        if not any(re.fullmatch(regex, v) for v in LISTED_FIXTURES):
+        if not any(re.fullmatch(regex, v) for v in listed):
             problems.append(f"fixture regex {regex[:12]}... has no LISTED_FIXTURES value")
     return [f"{CONFIG.name}: {p}" for p in problems]
 
 
-# Inputs each check must reject. gitleaks 8.30.1 loads every config here, and each one
-# stops it reporting something. A check that stopped rejecting one would pass configs it
-# exists to stop, and nothing else would notice, so they run before the real files.
+def exemptions(cfg: dict) -> list[str]:
+    """One line per [[allowlists]] entry that check_config accepts, so a green run shows
+    what it excused. A value is described by its length, never printed."""
+    lines = []
+    for i, al in enumerate(cfg.get("allowlists", [])):
+        regexes = al.get("regexes", [])
+        if "targetRules" in al:
+            what = f"scoped to this repo's rules {al['targetRules']}, {len(regexes)} pattern(s)"
+            if "commits" in al:
+                what += f", in commit(s) {', '.join(c[:12] for c in al['commits'])}"
+        else:
+            where = (
+                f"in commit(s) {', '.join(c[:12] for c in al['commits'])}"
+                if "commits" in al
+                else "under tests/"
+            )
+            sizes = ", ".join(f"{len(_literal(r))} chars" for r in regexes)
+            form = "rotated" if "commits" in al else "fixture"
+            what = f"{form} value(s) {where}; values: {sizes}"
+        lines.append(f"[[allowlists]] #{i + 1}: {what}")
+    return lines
+
+
+# Inputs each check must reject. Most are configs gitleaks 8.30.1 loads and then reports
+# less under; the rest pin a branch of check_config that one of those depends on. A check
+# that stopped rejecting one would pass configs it exists to stop, and nothing else would
+# notice, so they run before the real files.
 _BASE = "[extend]\nuseDefault = true\n"
 _OWN = '[[rules]]\nid = "probe-own-rule"\nregex = "probe-own"\n'
 _EXACT = "[[allowlists]]\ncondition = 'AND'\nregexTarget = 'secret'\n"
@@ -450,6 +507,69 @@ BAD_CONFIGS: list[tuple[str, str]] = [
         "rotated form, with paths",
         _BASE + _EXACT + f"commits = ['{_SHA_X}']\npaths = ['.*']\nregexes = ['^x$']\n",
     ),
+    ("useDefault a string", "[extend]\nuseDefault = 'false'\n"),
+    (
+        "scoped form, TargetRules beside targetRules",
+        _BASE
+        + _OWN
+        + "[[allowlists]]\ntargetRules = ['probe-own-rule']\nTargetRules = ['private-key']\n"
+        + "regexes = ['.*']\n",
+    ),
+    (
+        "rotated form, condition OR (exempts the whole commit)",
+        _BASE + "[[allowlists]]\ncondition = 'OR'\nregexTarget = 'secret'\n"
+        f"commits = ['{_SHA_X}']\nregexes = ['^x$']\n",
+    ),
+    (
+        "rotated form, regexTarget match",
+        _BASE + "[[allowlists]]\ncondition = 'AND'\nregexTarget = 'match'\n"
+        f"commits = ['{_SHA_X}']\nregexes = ['^x$']\n",
+    ),
+    ("rotated form, 41-hex sha", _BASE + _EXACT + f"commits = ['{'0' * 41}']\nregexes = ['^x$']\n"),
+    (
+        "rotated form, an escape that is not a value",
+        _BASE + _EXACT + f"commits = ['{_SHA_X}']\nregexes = ['^a\\d$']\n",
+    ),
+]
+
+# The fixture form is judged against the listed values, so its rows run with one listed:
+# a synthetic PAT-shaped value, assembled like PLANTED and different from it.
+_FIXTURE = "ghp_" + "F7wQ2kVz9TbR4mJ8nLx3sYc6HgD5pQa1BeM0"
+_FIX = _EXACT + "paths = ['^tests/']\n"
+BAD_FIXTURE_CONFIGS: list[tuple[str, str]] = [
+    # Matches the listed value and not PLANTED, so the plant under tests/ still goes red.
+    ("fixture form, a pattern not a value", _BASE + _FIX + "regexes = ['^ghp_[A-Za-w].*$']\n"),
+    (
+        "fixture form, condition OR",
+        _BASE + "[[allowlists]]\ncondition = 'OR'\nregexTarget = 'secret'\n"
+        f"paths = ['^tests/']\nregexes = ['^{_FIXTURE}$']\n",
+    ),
+    ("fixture form, no listed value", _BASE + _FIX + "regexes = ['^ghp_other$']\n"),
+]
+
+# Inputs each check must accept: a check that refused them would force a weaker config.
+# A rotated private key spans lines, so the one-line \n spelling and re.escape's own are
+# both accepted (gitleaks 8.30.1 exempts the key in its listed commit under each).
+_MULTI = "probe-line-one\nprobe line two"
+_MULTI_ONE_LINE = re.escape(_MULTI).replace("\\\n", "\\n")
+GOOD_CONFIGS: list[tuple[str, str, tuple[str, ...]]] = [
+    (
+        "scoped to this repo's rule",
+        _BASE + _OWN + "[[allowlists]]\ntargetRules = ['probe-own-rule']\nregexes = ['.*']\n",
+        (),
+    ),
+    ("rotated, one line", _BASE + _EXACT + f"commits = ['{_SHA_X}']\nregexes = ['^x$']\n", ()),
+    (
+        "rotated, multi-line written \\n",
+        _BASE + _EXACT + f"commits = ['{_SHA_X}']\nregexes = ['^{_MULTI_ONE_LINE}$']\n",
+        (),
+    ),
+    (
+        "rotated, multi-line as re.escape leaves it",
+        _BASE + _EXACT + f"commits = ['{_SHA_X}']\nregexes = ['''^{re.escape(_MULTI)}$''']\n",
+        (),
+    ),
+    ("fixture, the listed value", _BASE + _FIX + f"regexes = ['^{_FIXTURE}$']\n", (_FIXTURE,)),
 ]
 
 # Edits to the real workflow, each of which makes CI scan less than the probe proves.
@@ -461,6 +581,7 @@ BAD_WORKFLOW_EDITS: list[tuple[str, str, str]] = [
     ("--no-git", "--source .", "--no-git --source ."),
     ("another --source", "--source .", "--source src"),
     ("-m dropped", "--full-history -m", "--full-history"),
+    ("--text dropped", "-m --text", "-m"),
     ("GITLEAKS_CONFIG_TOML", "set +e", "set +e\n          export GITLEAKS_CONFIG_TOML=x"),
     ("working-directory", SCAN_STEP, f"{SCAN_STEP}\n        working-directory: src"),
     ("PR heads not fetched", PR_FETCH, "true"),
@@ -478,6 +599,12 @@ def self_test(workflow: str) -> list[str]:
     for label, text in BAD_CONFIGS:
         if not check_config(text):
             problems.append(f"self-test: check_config accepted a bad config: {label}")
+    for label, text in BAD_FIXTURE_CONFIGS:
+        if not check_config(text, (_FIXTURE,)):
+            problems.append(f"self-test: check_config accepted a bad config: {label}")
+    for label, text, listed in GOOD_CONFIGS:
+        if refused := check_config(text, listed):
+            problems.append(f"self-test: check_config refused a good config: {label}: {refused[0]}")
     for label, old, new in BAD_WORKFLOW_EDITS:
         edited = workflow.replace(old, new, 1)
         if edited == workflow:
@@ -500,6 +627,10 @@ def check_suppressions() -> list[str]:
     Either is written into the content the gate scans, so a PR could silence its own
     finding. Neither is used here today, so any is a failure: one added later is seen and
     reviewed, instead of suppressing quietly (KB SC-68; githost-mcp F-01, #1728).
+
+    A .gitattributes that makes git diff a path as binary is not refused here: --text in
+    the scan reads those paths anyway, and a plant under each attribute proves it. The
+    history search below runs with the same options, so it sees the marker there too.
     """
     problems = []
     if (REPO / ".gitleaksignore").exists():
@@ -581,6 +712,20 @@ def _plant(rel: str, line: str) -> Callable[[Path], None]:
     return lambda w: _commit_then_remove(w, rel, line)
 
 
+def _plant_under_attribute(attribute: str) -> Callable[[Path], None]:
+    """Commit a .gitattributes that marks the planted path, and keep it in the tree: git
+    applies the checkout's attributes to every commit's diff, old ones included."""
+
+    def plant(work: Path) -> None:
+        rel = "planted_attr.json"
+        (work / ".gitattributes").write_text(f"{rel} {attribute}\n")
+        subprocess.run([*_git(work), "add", ".gitattributes"], check=True, capture_output=True)
+        subprocess.run([*_git(work), "commit", "-qm", "attrs"], check=True, capture_output=True)
+        _commit_then_remove(work, rel, _token(PLANTED))
+
+    return plant
+
+
 # Each case must go red. They cover what a config or option change could quietly stop
 # the scan reading, not only "is the scanner on". Each is (label, plant, planted line).
 # The whole line, not the value, is what must be gone from the working tree afterwards:
@@ -597,6 +742,14 @@ PLANTS: list[tuple[str, Callable[[Path], None], str]] = [
     ("a nested x/tests/", _plant("x/tests/planted_secret.py", _token(PLANTED)), _token(PLANTED)),
     # Without -m in --log-opts, git log prints no diff for a merge commit.
     ("only in a merge conflict resolution", _plant_in_merge_resolution, _token(PLANTED)),
+    # Without --text in --log-opts, git prints "Binary files differ" for each of these.
+    ("a path .gitattributes marks -diff", _plant_under_attribute("-diff"), _token(PLANTED)),
+    ("a path .gitattributes marks binary", _plant_under_attribute("binary"), _token(PLANTED)),
+    (
+        "a file holding a NUL byte",
+        _plant("planted_nul.py", _token(PLANTED) + "\n\0"),
+        _token(PLANTED),
+    ),
 ]
 # A listed fixture value is exempt only under tests/: not at the root, not in a sibling.
 for _value in LISTED_FIXTURES:
@@ -717,15 +870,18 @@ def main() -> int:
         print(f"FAIL  {problem}")
     if problems:
         return 1
+    bad = len(BAD_CONFIGS) + len(BAD_FIXTURE_CONFIGS)
     print(
-        f"ok    self-test: {len(BAD_CONFIGS)} bad configs and {len(BAD_WORKFLOW_EDITS)} "
-        "bad workflow edits all rejected"
+        f"ok    self-test: {bad} bad configs and {len(BAD_WORKFLOW_EDITS)} bad workflow "
+        f"edits all rejected; {len(GOOD_CONFIGS)} good configs accepted"
     )
     print(
         f"ok    the scan step runs {shlex.join(EXPECTED_SCAN)!r} after fetching PR heads; "
-        f"{CONFIG.name} loads the default rules unchanged; no inline allow marker in "
-        "history and no .gitleaksignore"
+        f"{CONFIG.name} loads the default rules, none disabled or redefined; no inline "
+        "allow marker in history and no .gitleaksignore"
     )
+    for line in exemptions(tomllib.loads(CONFIG.read_text())) or ["none"]:
+        print(f"ok    {CONFIG.name} exemption: {line}")
 
     # Planted first, and RETURN before the clean check rather than collecting both
     # results. The list form evaluated BOTH, so a run where the planted secret went
