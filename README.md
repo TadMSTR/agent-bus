@@ -287,6 +287,7 @@ Events that automatically route to `cross-agent` scope regardless of the `scope`
 | `task.routing-failed` | No agent manifest match found |
 | `task.dead-lettered` | Dispatcher gave up on a task and moved it to `dead-letters/` |
 | `task.workflow-started` | Dispatcher started a Temporal workflow for the task |
+| `task.held` | Dispatcher held a security return for Ted instead of starting it (task-dispatcher 1.10.0+; follows the `task.approved` with `launch: return-hold`) |
 | `task.dispatched` | **Deprecated, no emitter since 0.5.0.** Kept for historical records: pickup is now `task.started`, and the dispatcher's approval hand-off is `task.pending-approval` |
 | `task.workflow_started` | **Deprecated spelling** of `task.workflow-started` (vikunja#553). Declared for one more release, then removed |
 | `run.started` / `run.ended` | Dispatcher wrote / closed a run record (`task-launches/*.json`) |
@@ -308,6 +309,7 @@ Events that automatically route to `cross-agent` scope regardless of the `scope`
 | `build.completed` | Build phase execution finished |
 | `deploy.started` | Deployment begun |
 | `deploy.completed` | Deployment finished |
+| `deploy.failed` / `deploy.refused` / `deploy.needs_operator` | A forge-deploy run that failed, was refused, or stopped for an operator (producer outbox) |
 | `security.finding` | Security agent logged a finding |
 | `tracker.ticket.created` | Vikunja ticket filed by an agent |
 | `config.proposal.countersign_requested` | steward asked security to countersign a config change |
@@ -316,8 +318,10 @@ Events that automatically route to `cross-agent` scope regardless of the `scope`
 | `update.cycle.completed` | Scheduled update cycle finished |
 | `compact_qc.complete` | Memory-compaction QC run finished |
 | `rollover_qc.complete` | Memory-rollover QC run finished |
+| `doc-cache.provisional.added` | doc-cache-mcp added a provisional doc to the promotion queue |
+| `posture.drift` / `posture.clean` | Monthly posture-snapshot drift audit: drift dispatched to security, or clean |
 
-High-priority events that also trigger a push notification: `audit.requested`, `task.failed`, `task.routing-failed`, `task.dead-lettered`, `handoff.created`.
+High-priority events that also trigger a push notification: `audit.requested`, `task.failed`, `task.routing-failed`, `task.dead-lettered`, `handoff.created`, `task.held`, `deploy.needs_operator`.
 
 **The lifecycle events are emitted by the component that changes the state**, after the
 write succeeds: task-queue-mcp for task transitions, task-dispatcher for approvals, dead
