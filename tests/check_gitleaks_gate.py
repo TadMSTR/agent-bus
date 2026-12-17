@@ -169,6 +169,25 @@ PR_FETCH = "git fetch --no-tags origin '+refs/pull/*/head:refs/remotes/origin/pu
 
 SCAN_STEP = "- name: Scan full history"
 _STEP_START = re.compile(r"^\s*- (name|uses):")
+# The scan step's whole body, stripped, not only its gitleaks line: the case statement is
+# what turns exit 42 into a failed job, so an edit there (42 exiting 0) disarms the gate
+# with the command unchanged.
+SCAN_STEP_BODY = [
+    "run: |",
+    "set +e",
+    "gitleaks detect --source . --redact --no-banner --exit-code 42 \\",
+    '--log-opts="--all --full-history -m"',
+    "code=$?",
+    'case "$code" in',
+    '0)  echo "clean: no secrets found in history" ;;',
+    '42) echo "::error::gitleaks found secrets in history"; exit 1 ;;',
+    '*)  echo "::error::gitleaks failed with exit $code \u2014 this is a SCANNER ERROR, '
+    'not a clean result"; exit 1 ;;',
+    "esac",
+]
+# Keys that let a step or job be skipped, or its failure ignored, or its script run by
+# something other than bash. None is used in this workflow.
+_SKIP_KEY = re.compile(r"^\s*(-\s*)?(if|continue-on-error|shell)\s*:")
 
 
 def _code_lines(text: str) -> list[str]:
@@ -190,6 +209,8 @@ def workflow_scan(text: str) -> list[str]:
         problems.append("a GITLEAKS_* variable is set: gitleaks reads its config from those")
     if any("working-directory" in ln for ln in lines):
         problems.append("working-directory is set: it moves what --source . scans")
+    if skips := sorted({m.group(2) for ln in lines if (m := _SKIP_KEY.match(ln))}):
+        problems.append(f"{', '.join(skips)} set: a step could be skipped or its failure ignored")
     starts = [i for i, ln in enumerate(lines) if ln.strip() == SCAN_STEP]
     if len(starts) != 1:
         return [f"{WORKFLOW.name}: {p}" for p in problems] + [
@@ -202,6 +223,8 @@ def workflow_scan(text: str) -> list[str]:
         if _STEP_START.match(ln):
             break
         step.append(ln)
+    if [ln.strip() for ln in step if ln.strip()] != SCAN_STEP_BODY:
+        problems.append(f"the {SCAN_STEP[2:]!r} step is not exactly SCAN_STEP_BODY")
     # Join shell line continuations, then find the commands that run gitleaks.
     joined = re.sub(r"\\\n\s*", " ", "\n".join(step)).splitlines()
     calls = []
@@ -442,6 +465,10 @@ BAD_WORKFLOW_EDITS: list[tuple[str, str, str]] = [
     ("working-directory", SCAN_STEP, f"{SCAN_STEP}\n        working-directory: src"),
     ("PR heads not fetched", PR_FETCH, "true"),
     ("a second scan", "code=$?", "code=$?\n          gitleaks detect --no-git"),
+    ("a finding exits 0", 'history"; exit 1 ;;', 'history"; exit 0 ;;'),
+    ("if: on the scan step", SCAN_STEP, f"{SCAN_STEP}\n        if: false"),
+    ("continue-on-error", SCAN_STEP, f"{SCAN_STEP}\n        continue-on-error: true"),
+    ("shell:", SCAN_STEP, f"{SCAN_STEP}\n        shell: sh"),
 ]
 
 
