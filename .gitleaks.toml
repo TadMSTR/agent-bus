@@ -41,3 +41,12 @@ regexes = [
     '''yourdomain''',
     '''example\.com''',
 ]
+
+# A homelab-rule finding in a commit that is public only as PR #1's history
+# (refs/pull/1/head): the ntfy URL in ecosystem.config.js, an internal hostname, not a
+# credential. The branch was deleted, but GitHub keeps PR heads, and the scan reads them.
+# Scoped to that rule and that commit: the same URL on any other commit is still reported.
+[[allowlists]]
+description = "ntfy URL in PR #1's head history (public, not removable by the owner)"
+targetRules = ["ntfy-real-channel"]
+commits = ["43c7b0dfa107afdca9f323cd2b3b3426d774b78b"]

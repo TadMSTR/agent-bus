@@ -8,11 +8,15 @@ green tick alone, which is how gates ship inert.
 
 So this runs the gate TWO-SIDED, after checking the two things it reads:
 
-  inputs   secret-scan.yml's --log-opts must be exactly the full-history set,
-           .gitleaks.toml must load the default rules and exempt nothing a default rule
-           finds outside the exact listed fixtures, and the scanned tree must choose no
-           suppression of its own: no inline allow marker in history, no .gitleaksignore
-           (workflow_log_opts, check_config, check_suppressions).
+  inputs   secret-scan.yml must fetch every PR head and run exactly one scan
+           command, EXPECTED_SCAN, with no GITLEAKS_* variable or working-directory;
+           .gitleaks.toml must hold only shapes check_config knows: the default rules,
+           none disabled or redefined, and allowlists scoped to this repo's own rules or
+           in one of two exact-value forms (a fixture under tests/, a rotated value in
+           the commits that hold it); and the scanned tree must choose no suppression of
+           its own: no inline allow marker in history, no .gitleaksignore (workflow_scan,
+           check_config, check_suppressions). Each check first runs over a table of
+           inputs it must reject (self_test), so a check that stopped rejecting is seen.
   planted  a synthetic credential is committed into a throwaway copy — gitleaks must
            exit with LEAK_EXIT specifically, NOT merely non-zero: gitleaks uses 1 for
            an operational error, so "non-zero" would accept a scan that broke before
@@ -28,17 +32,20 @@ the real repo would therefore poison its history permanently. `tempfile.Temporar
 also survives a `finally`-skipping SIGTERM better than an in-place mutate-and-restore,
 which leaves the repo dirty if the runner is cancelled mid-step.
 
-Ported from githost-mcp (d6f1221) for gh-repo-security-baseline-2026-12 part 3, with two
-gaps closed: --log-opts is compared exactly rather than checked for -m (vikunja#1729), and
-the listed fixtures are checked against .gitleaks.toml before anything is planted
-(vikunja#1728).
+Ported from githost-mcp (d6f1221), with two gaps closed: --log-opts is compared exactly
+rather than checked for -m (vikunja#1729), and the listed fixtures are checked against
+.gitleaks.toml before anything is planted (vikunja#1728). Since then the whole scan
+command is compared, not only --log-opts, and the config check accepts known shapes
+instead of refusing known-bad ones.
 
 Run locally with:  python tests/check_gitleaks_gate.py
 """
 
 from __future__ import annotations
 
+import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -74,6 +81,12 @@ PLANTED = "ghp_" + "x9Kq2mVb7TzR4nJ8pLw3sYd6HgF5cQa1BeN0"
 # (2026-12-16). Adding a fixture allowlist means adding its values here; check_config
 # fails until you do, and each one is then planted where it must NOT be exempt.
 LISTED_FIXTURES: tuple[str, ...] = ()
+
+# A credential that reached history is rotated first, then recorded in .gitleaks.toml as a
+# rotated value: one [[allowlists]] entry with condition AND, regexTarget secret, the full
+# SHAs of the commits that hold it, and one anchored literal regex, ^<re.escape(value)>$.
+# Nothing is listed here for it: the probe reads the value back from the regex and plants
+# it on a fresh commit, where it must still be reported.
 
 # The three homelab rules .gitleaks.toml adds. Synthetic hosts on the real names, which
 # are what the rules match; assembled at runtime so this file does not trip them itself.
@@ -133,73 +146,237 @@ LEAK_EXIT = 42
 # substring or "contains -m" (vikunja#1729: the narrowing options above passed that).
 EXPECTED_LOG_OPTS = ["--all", "--full-history", "-m"]
 
-# --log-opts is READ FROM secret-scan.yml's "Scan full history" step, not copied here. A
-# copy proves the probe's own options: with -m dropped from the workflow alone, a copied
-# value stayed green while CI went back to skipping merge resolutions.
-_LOG_OPTS_RE = re.compile(r'--log-opts="([^"]*)"')
+# The WHOLE scan command in secret-scan.yml's "Scan full history" step, as shlex reads it.
+# Comparing only --log-opts proved the probe's own copy of everything else: --config,
+# --baseline-path, -i/--gitleaks-ignore-path, --max-target-megabytes, --no-git or another
+# --source each make CI scan less while the planted cases, run with this list, stay red.
+EXPECTED_SCAN = [
+    "gitleaks",
+    "detect",
+    "--source",
+    ".",
+    "--redact",
+    "--no-banner",
+    "--exit-code",
+    str(LEAK_EXIT),
+    f"--log-opts={' '.join(EXPECTED_LOG_OPTS)}",
+]
+
+# actions/checkout fetches branches and tags. A closed PR's head stays public under
+# refs/pull/<n>/head after its branch is deleted, and only GitHub Support can remove it, so
+# the scan fetches those too. Must appear, exactly, in a step before the scan.
+PR_FETCH = "git fetch --no-tags origin '+refs/pull/*/head:refs/remotes/origin/pull/*'"
+
+SCAN_STEP = "- name: Scan full history"
+_STEP_START = re.compile(r"^\s*- (name|uses):")
 
 
-def workflow_log_opts() -> str:
-    """The --log-opts value the workflow's scan step passes. Raises unless the flag
-    appears once, quoted, and its value is exactly EXPECTED_LOG_OPTS."""
-    lines = [ln for ln in WORKFLOW.read_text().splitlines() if not ln.lstrip().startswith("#")]
-    flags = sum(ln.count("--log-opts") for ln in lines)
-    found = [m.group(1) for ln in lines for m in _LOG_OPTS_RE.finditer(ln)]
-    if flags != 1 or len(found) != 1:
-        raise RuntimeError(
-            f'expected one --log-opts="..." in {WORKFLOW.name}, found {flags} flag(s), '
-            f"{len(found)} quoted"
-        )
-    if found[0].split() != EXPECTED_LOG_OPTS:
-        raise RuntimeError(
-            f"{WORKFLOW.name} --log-opts is {found[0]!r}, not "
-            f"{' '.join(EXPECTED_LOG_OPTS)!r}: anything else narrows the history scanned"
-        )
-    return found[0]
+def _code_lines(text: str) -> list[str]:
+    return [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
 
 
-def check_config() -> list[str]:
+def workflow_scan(text: str) -> list[str]:
+    """Problems with the workflow's scan. Empty means CI runs exactly EXPECTED_SCAN, after
+    fetching every PR head, with nothing in its environment that gitleaks reads.
+
+    gitleaks takes its config from GITLEAKS_CONFIG / GITLEAKS_CONFIG_TOML ahead of
+    .gitleaks.toml (measured with 8.30.1: a GITLEAKS_CONFIG_TOML that disables a rule turns
+    exit 42 into 0 with the command line unchanged). Any GITLEAKS_ name is refused, set in
+    an env: block or written to $GITHUB_ENV. working-directory would move --source.
+    """
+    lines = _code_lines(text)
+    problems = []
+    if any("GITLEAKS_" in ln for ln in lines):
+        problems.append("a GITLEAKS_* variable is set: gitleaks reads its config from those")
+    if any("working-directory" in ln for ln in lines):
+        problems.append("working-directory is set: it moves what --source . scans")
+    starts = [i for i, ln in enumerate(lines) if ln.strip() == SCAN_STEP]
+    if len(starts) != 1:
+        return [f"{WORKFLOW.name}: {p}" for p in problems] + [
+            f"{WORKFLOW.name}: expected one step {SCAN_STEP[2:]!r}, found {len(starts)}"
+        ]
+    if not any(ln.strip() in (PR_FETCH, f"run: {PR_FETCH}") for ln in lines[: starts[0]]):
+        problems.append(f"no step before the scan runs exactly: {PR_FETCH}")
+    step = []
+    for ln in lines[starts[0] + 1 :]:
+        if _STEP_START.match(ln):
+            break
+        step.append(ln)
+    # Join shell line continuations, then find the commands that run gitleaks.
+    joined = re.sub(r"\\\n\s*", " ", "\n".join(step)).splitlines()
+    calls = []
+    for ln in joined:
+        try:
+            argv = shlex.split(ln)
+        except ValueError:
+            problems.append(f"unparseable line in the scan step: {ln.strip()!r}")
+            continue
+        if argv and argv[0].rsplit("/", 1)[-1] == "gitleaks":
+            calls.append(argv)
+    if len(calls) != 1:
+        problems.append(f"the scan step runs gitleaks {len(calls)} time(s), not once")
+    elif calls[0] != EXPECTED_SCAN:
+        problems.append(f"the scan command is {calls[0]}, not {EXPECTED_SCAN}")
+    return [f"{WORKFLOW.name}: {p}" for p in problems]
+
+
+# The keys each table may hold, spelled as gitleaks spells them. gitleaks reads keys
+# case-insensitively and tomllib does not, so [AllowList] or [[Allowlists]] is a key
+# nothing below would look at while gitleaks applies it: any key not listed is refused.
+TOP_KEYS = {"title", "extend", "rules", "allowlists"}
+EXTEND_KEYS = {"useDefault"}  # not disabledRules, path or url
+RULE_KEYS = {"id", "description", "regex", "secretGroup", "entropy", "keywords", "path", "tags"}
+SCOPED_KEYS = {
+    "description",
+    "targetRules",
+    "condition",
+    "regexTarget",
+    "regexes",
+    "paths",
+    "stopwords",
+    "commits",
+}
+FIXTURE_KEYS = {"description", "condition", "regexTarget", "paths", "regexes"}
+ROTATED_KEYS = {"description", "condition", "regexTarget", "commits", "regexes"}
+_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def _gitleaks_env() -> dict[str, str]:
+    """This environment without GITLEAKS_*: CI sets none (workflow_scan), so neither may we."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GITLEAKS_")}
+
+
+def default_rule_ids(ids: set[str]) -> set[str]:
+    """The ids in `ids` that name one of the pinned gitleaks' default rules.
+
+    Asked of the binary, not a copied list: --enable-rule refuses an id the loaded config
+    does not have ("not found in rules", exit 1), so with a defaults-only config exit 0
+    means the id is a default rule (measured with 8.30.1). A [[rules]] entry with that id
+    is merged into the default rule, and can replace its regex or carry an allowlist for it.
+    """
+    found = set()
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Path(tmp) / "defaults.toml"
+        cfg.write_text("[extend]\nuseDefault = true\n")
+        empty = Path(tmp) / "empty"
+        empty.mkdir()
+        for rule_id in sorted(ids):
+            argv = ["gitleaks", "dir", str(empty), "-c", str(cfg), "--enable-rule", rule_id]
+            r = subprocess.run(
+                [*argv, "--no-banner", "-l", "warn"],
+                capture_output=True,
+                text=True,
+                env=_gitleaks_env(),
+            )
+            if r.returncode == 0:
+                found.add(rule_id)
+            elif "not found in rules" not in r.stdout + r.stderr:
+                raise RuntimeError(f"gitleaks --enable-rule {rule_id!r} exited {r.returncode}")
+    return found
+
+
+def _anchored(regexes: object) -> bool:
+    return (
+        isinstance(regexes, list)
+        and bool(regexes)
+        and all(isinstance(r, str) and r.startswith("^") and r.endswith("$") for r in regexes)
+    )
+
+
+def _literal(regex: str) -> str:
+    """The value an anchored, regex-escaped literal matches: ^<re.escape(value)>$."""
+    return re.sub(r"\\(.)", r"\1", regex[1:-1])
+
+
+def rotated_values(cfg: dict) -> list[str]:
+    """The exact values the rotated-value allowlists name, read back from their regexes."""
+    return [
+        _literal(regex)
+        for al in cfg.get("allowlists", [])
+        if "targetRules" not in al and "commits" in al and _anchored(al.get("regexes"))
+        for regex in al["regexes"]
+    ]
+
+
+def check_config(text: str) -> list[str]:
     """Problems with .gitleaks.toml that would let a default-rule finding through.
 
-    A planted case only proves what it plants. These are the shapes that exempt something
-    nobody planted: a config that drops the default rules, an allowlist that covers every
-    rule, and a fixture allowlist whose values the probe does not exercise.
+    The shapes it accepts, not a list of bad ones: a blocklist missed disabledRules, a
+    [[rules]] entry reusing a default id, and case variants of the allowlist tables. The
+    default rules load, none is disabled or redefined, no rule carries its own allowlist,
+    and every [[allowlists]] entry is one of three forms: scoped by targetRules to this
+    repo's own rules; an exact fixture value under tests/; or an exact rotated value in the
+    commits that hold it.
     """
-    if not CONFIG.exists():
-        return [f"{CONFIG.name} is missing"]
-    cfg = tomllib.loads(CONFIG.read_text())
+    cfg = tomllib.loads(text)
     problems = []
+    for key in sorted(set(cfg) - TOP_KEYS):
+        if key.lower() == "allowlist":
+            problems.append(f"a global [{key}] table exempts findings from every rule")
+        else:
+            problems.append(f"top-level key {key!r} is refused (gitleaks ignores key case)")
+    extend = cfg.get("extend", {})
     # Zero rules: an allowlist-only config replaces the defaults instead of adding to them.
-    if cfg.get("extend", {}).get("useDefault") is not True:
+    if extend.get("useDefault") is not True:
         problems.append("[extend] useDefault = true is missing: the default rules are not loaded")
-    # The legacy single [allowlist] table applies to every rule, default ones included.
-    if "allowlist" in cfg:
-        problems.append("a global [allowlist] table exempts findings from every rule")
-    custom = {r.get("id") for r in cfg.get("rules", [])}
+    for key in sorted(set(extend) - EXTEND_KEYS):
+        problems.append(f"[extend] {key} is refused: only useDefault is allowed")
+    rules = cfg.get("rules", [])
+    ids = set()
+    for i, rule in enumerate(rules):
+        for key in sorted(set(rule) - RULE_KEYS):
+            problems.append(f"[[rules]] #{i + 1} key {key!r} is refused")
+        if not isinstance(rule.get("id"), str) or not isinstance(rule.get("regex"), str):
+            problems.append(f"[[rules]] #{i + 1} needs a string id and regex")
+        elif rule["id"] in ids:
+            problems.append(f"[[rules]] id {rule['id']!r} repeats")
+        else:
+            ids.add(rule["id"])
+    for rule_id in sorted(default_rule_ids(ids)):
+        problems.append(f"[[rules]] id {rule_id!r} is a default rule: this entry would change it")
     fixtures = []
     for i, al in enumerate(cfg.get("allowlists", [])):
         where = f"[[allowlists]] #{i + 1}"
-        targets = al.get("targetRules")
-        if targets is not None:
+        regexes = al.get("regexes")
+        if "targetRules" in al:
             # Scoped to this repo's own rules, it cannot excuse a default-rule credential.
-            stray = sorted(set(targets) - custom)
+            targets = al["targetRules"]
+            stray = sorted(set(targets) - ids)
             if not targets or stray:
                 problems.append(f"{where} targetRules names non-custom rules: {stray or targets}")
+            if extra := sorted(set(al) - SCOPED_KEYS):
+                problems.append(f"{where} keys {extra} are refused")
             continue
-        # Unscoped, it covers the default rules: only the exact-fixture form is allowed.
-        regexes = al.get("regexes", [])
-        if (
-            al.get("condition") != "AND"
-            or al.get("regexTarget") != "secret"
-            or al.get("paths") != ["^tests/"]
-            or set(al) - {"description", "condition", "regexTarget", "paths", "regexes"}
-            or not regexes
-            or not all(r.startswith("^") and r.endswith("$") for r in regexes)
+        # Unscoped, it covers the default rules: only the two exact-value forms.
+        exact = al.get("condition") == "AND" and al.get("regexTarget") == "secret"
+        if "commits" in al:
+            commits = al["commits"]
+            if not (
+                exact
+                and set(al) <= ROTATED_KEYS
+                and isinstance(commits, list)
+                and commits
+                and all(isinstance(c, str) and _SHA.fullmatch(c) for c in commits)
+                and _anchored(regexes)
+            ):
+                problems.append(
+                    f"{where} is not the rotated-value form (condition AND, regexTarget "
+                    "secret, full 40-hex commits, anchored literal regexes, nothing else)"
+                )
+            elif any(re.escape(_literal(r)) != r[1:-1] for r in regexes):
+                problems.append(f"{where} regexes must each be one exact value, regex-escaped")
+            continue
+        if not (
+            exact
+            and set(al) <= FIXTURE_KEYS
+            and al.get("paths") == ["^tests/"]
+            and _anchored(regexes)
         ):
             problems.append(
                 f"{where} covers the default rules and is not the exact-fixture form "
                 "(condition AND, regexTarget secret, paths ['^tests/'], anchored regexes)"
             )
+            continue
         fixtures.extend(regexes)
     # vikunja#1728: a LISTED_FIXTURES value the config no longer lists is planted, found,
     # and reported as "not exempt outside tests/", which proves nothing about the scoping.
@@ -210,6 +387,77 @@ def check_config() -> list[str]:
         if not any(re.fullmatch(regex, v) for v in LISTED_FIXTURES):
             problems.append(f"fixture regex {regex[:12]}... has no LISTED_FIXTURES value")
     return [f"{CONFIG.name}: {p}" for p in problems]
+
+
+# Inputs each check must reject. gitleaks 8.30.1 loads every config here, and each one
+# stops it reporting something. A check that stopped rejecting one would pass configs it
+# exists to stop, and nothing else would notice, so they run before the real files.
+_BASE = "[extend]\nuseDefault = true\n"
+_OWN = '[[rules]]\nid = "probe-own-rule"\nregex = "probe-own"\n'
+_EXACT = "[[allowlists]]\ncondition = 'AND'\nregexTarget = 'secret'\n"
+_SHA_X = "0" * 40
+BAD_CONFIGS: list[tuple[str, str]] = [
+    ("no [extend]", "title = 'x'\n"),
+    ("useDefault false", "[extend]\nuseDefault = false\n"),
+    ("disabledRules", _BASE + "disabledRules = ['private-key']\n"),
+    ("extend path", _BASE + "path = 'other.toml'\n"),
+    ("rule reusing a default id", _BASE + "[[rules]]\nid = 'private-key'\nregex = 'zz'\n"),
+    ("rule-level allowlist", _BASE + _OWN + "[rules.allowlist]\nregexes = ['.*']\n"),
+    ("[allowlist]", _BASE + "[allowlist]\nregexes = ['.*']\n"),
+    ("[AllowList]", _BASE + "[AllowList]\nregexes = ['.*']\n"),
+    ("[[Allowlists]]", _BASE + "[[Allowlists]]\nregexes = ['.*']\n"),
+    ("[Extend] beside [extend]", _BASE + "[Extend]\ndisabledRules = ['private-key']\n"),
+    ("unscoped [[allowlists]]", _BASE + "[[allowlists]]\nregexes = ['.*']\n"),
+    (
+        "targetRules naming a default rule",
+        _BASE + "[[allowlists]]\ntargetRules = ['private-key']\nregexes = ['.*']\n",
+    ),
+    (
+        "TargetRules spelling",
+        _BASE + _OWN + "[[allowlists]]\nTargetRules = ['probe-own-rule']\nregexes = ['.*']\n",
+    ),
+    ("fixture form outside tests/", _BASE + _EXACT + "paths = ['^src/']\nregexes = ['^x$']\n"),
+    ("rotated form, short sha", _BASE + _EXACT + "commits = ['abc123']\nregexes = ['^x$']\n"),
+    ("rotated form, unanchored", _BASE + _EXACT + f"commits = ['{_SHA_X}']\nregexes = ['x']\n"),
+    (
+        "rotated form, a pattern not a value",
+        _BASE + _EXACT + f"commits = ['{_SHA_X}']\nregexes = ['^ghp_.*$']\n",
+    ),
+    (
+        "rotated form, with paths",
+        _BASE + _EXACT + f"commits = ['{_SHA_X}']\npaths = ['.*']\nregexes = ['^x$']\n",
+    ),
+]
+
+# Edits to the real workflow, each of which makes CI scan less than the probe proves.
+BAD_WORKFLOW_EDITS: list[tuple[str, str, str]] = [
+    ("--config", "--source .", "--config other.toml --source ."),
+    ("--baseline-path", "--source .", "--baseline-path b.json --source ."),
+    ("-i", "--source .", "-i /tmp --source ."),
+    ("--max-target-megabytes", "--source .", "--max-target-megabytes 1 --source ."),
+    ("--no-git", "--source .", "--no-git --source ."),
+    ("another --source", "--source .", "--source src"),
+    ("-m dropped", "--full-history -m", "--full-history"),
+    ("GITLEAKS_CONFIG_TOML", "set +e", "set +e\n          export GITLEAKS_CONFIG_TOML=x"),
+    ("working-directory", SCAN_STEP, f"{SCAN_STEP}\n        working-directory: src"),
+    ("PR heads not fetched", PR_FETCH, "true"),
+    ("a second scan", "code=$?", "code=$?\n          gitleaks detect --no-git"),
+]
+
+
+def self_test(workflow: str) -> list[str]:
+    """Each check run over inputs it must reject. Empty means every one was rejected."""
+    problems = []
+    for label, text in BAD_CONFIGS:
+        if not check_config(text):
+            problems.append(f"self-test: check_config accepted a bad config: {label}")
+    for label, old, new in BAD_WORKFLOW_EDITS:
+        edited = workflow.replace(old, new, 1)
+        if edited == workflow:
+            problems.append(f"self-test: edit {label!r} no longer applies to {WORKFLOW.name}")
+        elif not workflow_scan(edited):
+            problems.append(f"self-test: workflow_scan accepted a bad workflow: {label}")
+    return problems
 
 
 # gitleaks' inline allow marker, assembled so that this file never holds it: a line that
@@ -246,23 +494,12 @@ def check_suppressions() -> list[str]:
     return problems
 
 
-def run_gitleaks(source: Path, log_opts: str) -> int:
-    """Exit code: 0 clean, LEAK_EXIT findings, anything else a scanner error."""
-    return subprocess.run(
-        [
-            "gitleaks",
-            "detect",
-            "--source",
-            str(source),
-            "--redact",
-            "--no-banner",
-            "--exit-code",
-            str(LEAK_EXIT),
-            f"--log-opts={log_opts}",
-        ],
-        capture_output=True,
-        text=True,
-    ).returncode
+def run_gitleaks(source: Path) -> int:
+    """Exit code: 0 clean, LEAK_EXIT findings, anything else a scanner error. The command
+    is CI's, EXPECTED_SCAN, with only --source changed."""
+    argv = list(EXPECTED_SCAN)
+    argv[argv.index("--source") + 1] = str(source)
+    return subprocess.run(argv, capture_output=True, text=True, env=_gitleaks_env()).returncode
 
 
 def _git(work: Path) -> list[str]:
@@ -348,11 +585,21 @@ for _value in LISTED_FIXTURES:
             _token(_value),
         ),
     ]
+# A rotated value is exempt only in the commits listed for it; on a fresh commit it is
+# reported. Read from the config, so the value is never written into this file.
+for _value in rotated_values(tomllib.loads(CONFIG.read_text()) if CONFIG.exists() else {}):
+    PLANTS.append(
+        (
+            "a rotated value on a commit not listed for it",
+            _plant("planted_rotated.py", _token(_value)),
+            _token(_value),
+        )
+    )
 for _label, _line in EXTRA_PLANTS:
     PLANTS.append((_label, _plant("planted_extra.py", _line), _line))
 
 
-def check_planted_fails(log_opts: str) -> bool:
+def check_planted_fails() -> bool:
     for label, plant, text in PLANTS:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / "repo"
@@ -377,7 +624,7 @@ def check_planted_fails(log_opts: str) -> bool:
                 )
                 return False
 
-            code = run_gitleaks(work, log_opts)
+            code = run_gitleaks(work)
             if code == 0:
                 print(
                     f"FAIL  [{label}] planted secret was NOT detected — the gate cannot "
@@ -396,8 +643,8 @@ def check_planted_fails(log_opts: str) -> bool:
     return True
 
 
-def check_clean_passes(log_opts: str) -> bool:
-    code = run_gitleaks(REPO, log_opts)
+def check_clean_passes() -> bool:
+    code = run_gitleaks(REPO)
     if code == LEAK_EXIT:
         print(
             f"FAIL  the real tree scans dirty (gitleaks exit {code}) — there is a "
@@ -429,28 +676,37 @@ def main() -> int:
     version = subprocess.run(["gitleaks", "version"], capture_output=True, text=True).stdout.strip()
     print(f"gitleaks version: {version or 'unknown'}")
 
-    try:
-        log_opts = workflow_log_opts()
-    except RuntimeError as exc:
-        print(f"FAIL  {exc}")
+    if not CONFIG.exists():
+        print(f"FAIL  {CONFIG.name} is missing")
         return 1
-    problems = check_config() + check_suppressions()
+    workflow = WORKFLOW.read_text()
+    try:
+        problems = self_test(workflow) + workflow_scan(workflow)
+        problems += check_config(CONFIG.read_text())
+    except (RuntimeError, tomllib.TOMLDecodeError) as exc:
+        problems = [f"{type(exc).__name__}: {exc}"]
+    problems += check_suppressions()
     for problem in problems:
         print(f"FAIL  {problem}")
     if problems:
         return 1
     print(
-        f"ok    --log-opts is {log_opts!r}; {CONFIG.name} loads the default rules; "
-        "no inline allow marker in history and no .gitleaksignore"
+        f"ok    self-test: {len(BAD_CONFIGS)} bad configs and {len(BAD_WORKFLOW_EDITS)} "
+        "bad workflow edits all rejected"
+    )
+    print(
+        f"ok    the scan step runs {shlex.join(EXPECTED_SCAN)!r} after fetching PR heads; "
+        f"{CONFIG.name} loads the default rules unchanged; no inline allow marker in "
+        "history and no .gitleaksignore"
     )
 
     # Planted first, and RETURN before the clean check rather than collecting both
     # results. The list form evaluated BOTH, so a run where the planted secret went
     # undetected still printed `ok  real tree scans clean` underneath the failure —
     # reassurance from a gate that had just reported it cannot fail.
-    if not check_planted_fails(log_opts):
+    if not check_planted_fails():
         return 1
-    if not check_clean_passes(log_opts):
+    if not check_clean_passes():
         return 1
     print(
         "gitleaks gate verified two-sided: it fails on a planted secret and passes "
