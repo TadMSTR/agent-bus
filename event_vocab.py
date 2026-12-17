@@ -145,6 +145,21 @@ CROSS_AGENT_EVENTS = frozenset(
         # host-forge-scripts audit-round-ledger.py --summary. Cross-agent: the operator's
         # audit-round review reads it beside subagent.stopped.
         "audit.baseline.completed",
+        # ── Declared 2026-12-17 (vikunja#1740).
+        # Each was already emitted by the code named beside it. The three deploy.* types
+        # come through the producer outbox, whose validator refuses an undeclared type in
+        # every mode, so none of them reached the log: from 2026-11-12 on, 158 sat in
+        # ~/.claude/comms/outbox/forge-deploy/.rejected/. The others reached it under `warn`,
+        # but only by the routing accident the module docstring describes.
+        "deploy.failed",  # host-forge-scripts lib/forge_deploy/events.py
+        "deploy.refused",  # host-forge-scripts lib/forge_deploy/events.py
+        "deploy.needs_operator",  # host-forge-scripts lib/forge_deploy/events.py
+        # task-dispatcher 1.10.0+: a security return held for Ted. Emitted after the
+        # task.approved that records the status change, which keeps `launch: return-hold`.
+        "task.held",
+        "doc-cache.provisional.added",  # doc-cache-mcp server.py, Ted's promotion queue
+        "posture.drift",  # host-forge-scripts posture-snapshot.py
+        "posture.clean",  # host-forge-scripts posture-snapshot.py
     }
 )
 
@@ -174,6 +189,13 @@ HIGH_PRIORITY_EVENTS = frozenset(
         # vikunja#557: seventeen audits were dead-lettered with nobody told.
         "task.dead-lettered",
         "handoff.created",
+        # Both mean Ted is needed (vikunja#1740): a return the dispatcher held rather than
+        # started, and a deploy row that stopped for an operator. Only events that reach
+        # fanout() push: those logged through the MCP log_event tool or a producer outbox.
+        # task-dispatcher writes task.held (and task.dead-lettered) through
+        # agent_bus_client.log_event, which does not fan out, so neither pushes today.
+        "task.held",
+        "deploy.needs_operator",
     }
 )
 

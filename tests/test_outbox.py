@@ -835,3 +835,48 @@ def test_cr03_a_large_backlog_drains_oldest_first(tmp_path, monkeypatch):
         os.close(fd)
     assert got == names[:10]
     assert more is True
+
+
+# ── replaying a quarantined file (vikunja#1740) ──────────────────────────────────
+
+
+def test_a_quarantined_file_moved_back_unchanged_drains_once_with_its_own_ts(tmp_path, monkeypatch):
+    """Deploy row 6 replays forge-deploy's quarantined events by moving each `.json` back to
+    the root unchanged. This pins what that relies on: once the type is declared, the file
+    drains exactly once, keeps its original `ts`, and is marked as an outbox ingest."""
+    root, logs = tmp_path / "ob", tmp_path / "logs"
+    original_ts = "2026-11-12T18:30:26.579642+00:00"
+    name, _ = _name()
+    p = _put(
+        root,
+        name=name,
+        body=lambda e: _body(
+            e, event="deploy.needs_operator", source="forge-deploy", ts=original_ts
+        ),
+    )
+    raw = p.read_bytes()
+
+    # The 0.7.2 drainer: the type is not declared, so the file is quarantined.
+    monkeypatch.setattr(ob, "CROSS_AGENT_EVENTS", ob.CROSS_AGENT_EVENTS - {"deploy.needs_operator"})
+    d, _rec = _drainer(root, logs, sources=frozenset({"forge-deploy"}))
+    assert d.drain_once() == 0
+    quarantined = root / ob.REJECTED_DIR / name
+    reason = json.loads((root / ob.REJECTED_DIR / f"{name}.reason").read_text())
+    assert reason["reason"] == "unknown_event"
+    assert reason["detail"] == "deploy.needs_operator"
+
+    # 0.8.0, after a restart: the replay is a plain rename back to the root.
+    monkeypatch.undo()
+    os.rename(quarantined, p)
+    assert p.read_bytes() == raw
+    d, _rec = _drainer(root, logs, sources=frozenset({"forge-deploy"}))
+    assert d.drain_once() == 1
+    assert d.drain_once() == 0
+    [e] = _logged(logs)
+    assert e["event"] == "deploy.needs_operator"
+    assert e["ts"] == original_ts
+    assert e["ingest"] == "outbox"
+    assert ob.parse_ts(e["ingested_at"]) > ob.parse_ts(original_ts)
+    assert not p.exists()
+    # The orphaned .reason is row 7's to remove; the drainer leaves it.
+    assert (root / ob.REJECTED_DIR / f"{name}.reason").exists()

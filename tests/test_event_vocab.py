@@ -271,3 +271,40 @@ def test_audit_baseline_completed_is_declared_cross_agent():
     assert "audit.baseline.completed" in event_vocab.CROSS_AGENT_EVENTS
     assert "audit.baseline.completed" not in event_vocab.SESSION_EVENTS
     assert event_vocab.unknown_event_reason("audit.baseline.completed", "enforce") is None
+
+
+# vikunja#1740: types live code already emitted, declared 2026-12-17. The three
+# deploy.* types arrive through the producer outbox, which refuses an undeclared type in
+# every mode, so for them a missing declaration means a missing event, not a warning.
+ADDITIVE_2026_12 = [
+    "deploy.failed",
+    "deploy.refused",
+    "deploy.needs_operator",
+    "task.held",
+    "doc-cache.provisional.added",
+    "posture.drift",
+    "posture.clean",
+]
+
+
+@pytest.mark.parametrize("event_type", ADDITIVE_2026_12)
+def test_additive_2026_12_types_are_declared_cross_agent(comms_dir, event_type):
+    assert event_type in event_vocab.CROSS_AGENT_EVENTS
+    assert event_type not in event_vocab.SESSION_EVENTS
+    assert event_vocab.unknown_event_reason(event_type, "enforce") is None
+    # A caller asking for the session log still lands cross-agent.
+    assert (
+        ab.log_event(event_type=event_type, source="s", summary="x", scope="session")["scope"]
+        == "cross-agent"
+    )
+
+
+@pytest.mark.parametrize("event_type", ["task.held", "deploy.needs_operator"])
+def test_events_that_need_ted_are_high_priority(event_type):
+    assert event_type in event_vocab.HIGH_PRIORITY_EVENTS
+
+
+def test_workspace_alert_is_not_declared():
+    """agent-workspace-scan's "workspace.alert" is metadata (workspace_event_type), not a bus
+    type: it logs workspace.drift/healed. Declaring it would bless a type nobody emits."""
+    assert "workspace.alert" not in event_vocab.KNOWN_EVENTS

@@ -2,7 +2,32 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.8.0] — 2026-12-17
+
+### Added
+
+- **Seven event types that live code already emitted** (vikunja#1740), each
+  declared cross-agent beside a comment naming its emitter:
+  - `deploy.failed`, `deploy.refused`, `deploy.needs_operator`: forge-deploy, through its
+    producer outbox. The outbox validator refuses an undeclared type in every
+    `AGENT_BUS_STRICT_VOCAB` mode, so from 2026-11-12 on all 158 of these
+    were quarantined in `.rejected/` with reason `unknown_event`, and the bus had no record
+    of a deploy that stopped. Moving a quarantined file back to its root unchanged now
+    drains it once, with its original `ts` and `ingest: outbox`.
+  - `task.held`: task-dispatcher 1.10.0 emits it for a security return held for Ted, after
+    the `task.approved` that records the status change.
+  - `doc-cache.provisional.added` (doc-cache-mcp), and `posture.drift` and `posture.clean`
+    (posture-snapshot.py). These reached the log under `warn` only by the unknown-type
+    routing; `enforce` would have dropped them.
+- `task.held` and `deploy.needs_operator` are high priority: both mean Ted is needed. That
+  set only drives the ntfy fan-out, which is off on forge, and only for events that reach
+  `fanout()`: those logged through the MCP `log_event` tool or a producer outbox.
+  `deploy.needs_operator` arrives by the outbox and would push. task-dispatcher writes
+  `task.held` (like `task.dead-lettered`) through `agent_bus_client.log_event`, which
+  appends to the log without fanning out, so neither of those two pushes.
+- `agent-workspace-scan.py`'s `workspace.alert` is deliberately **not** declared: it is a
+  `metadata.workspace_event_type` value, and the bus type that scan logs is
+  `workspace.drift` / `workspace.healed`.
 
 ### Security
 
