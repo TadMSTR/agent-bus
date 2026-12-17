@@ -10,8 +10,9 @@ All notable changes to this project will be documented in this file.
   8.30.1, pinned by version and SHA-256, scans the full history of every branch on push to
   main, on each PR and weekly. `tests/check_gitleaks_gate.py` runs first and fails the job
   unless the scan's `--log-opts` is exactly `--all --full-history -m`, `.gitleaks.toml`
-  loads the default rules and exempts nothing outside exact listed fixtures, and every
-  planted synthetic credential (in history only, under `tests/`, in a merge resolution, and one per homelab rule)
+  loads the default rules and exempts nothing outside exact listed fixtures, no commit
+  in history carries gitleaks' inline allow comment and no `.gitleaksignore` exists, and
+  every planted synthetic credential (in history only, under `tests/`, in a merge resolution, and one per homelab rule)
   turns the scan red while the real tree stays green.
 - **CodeQL** (`codeql.yml`, F3) for `python` and `actions`, `security-and-quality`, weekly
   as well; **OSSF Scorecard** (`scorecard.yml`, F4), results published; **CODEOWNERS** (F2).

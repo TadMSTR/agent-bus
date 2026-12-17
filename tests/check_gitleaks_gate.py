@@ -8,9 +8,11 @@ green tick alone, which is how gates ship inert.
 
 So this runs the gate TWO-SIDED, after checking the two things it reads:
 
-  inputs   secret-scan.yml's --log-opts must be exactly the full-history set, and
+  inputs   secret-scan.yml's --log-opts must be exactly the full-history set,
            .gitleaks.toml must load the default rules and exempt nothing a default rule
-           finds outside the exact listed fixtures (check_scan_options, check_config).
+           finds outside the exact listed fixtures, and the scanned tree must choose no
+           suppression of its own: no inline allow marker in history, no .gitleaksignore
+           (workflow_log_opts, check_config, check_suppressions).
   planted  a synthetic credential is committed into a throwaway copy — gitleaks must
            exit with LEAK_EXIT specifically, NOT merely non-zero: gitleaks uses 1 for
            an operational error, so "non-zero" would accept a scan that broke before
@@ -207,6 +209,40 @@ def check_config() -> list[str]:
     for regex in fixtures:
         if not any(re.fullmatch(regex, v) for v in LISTED_FIXTURES):
             problems.append(f"fixture regex {regex[:12]}... has no LISTED_FIXTURES value")
+    return [f"{CONFIG.name}: {p}" for p in problems]
+
+
+# gitleaks' inline allow marker, assembled so that this file never holds it: a line that
+# does is exempt from the scan, and would be counted by check_suppressions below.
+ALLOW_MARKER = "gitleaks" + ":allow"
+
+
+def check_suppressions() -> list[str]:
+    """Suppressions the scanned tree chooses for itself, which no config check sees.
+
+    gitleaks skips a finding on a line that carries its inline allow marker, and one whose
+    fingerprint is in a root .gitleaksignore, read with no flag (both measured with 8.30.1).
+    Either is written into the content the gate scans, so a PR could silence its own
+    finding. Neither is used here today, so any is a failure: one added later is seen and
+    reviewed, instead of suppressing quietly (KB SC-68; githost-mcp F-01, #1728).
+    """
+    problems = []
+    if (REPO / ".gitleaksignore").exists():
+        problems.append("a root .gitleaksignore exists: its fingerprints suppress findings")
+    # The marker anywhere in the history the scan reads, with the scan's own options: a
+    # line that held it once still suppresses the finding in that commit.
+    log = subprocess.run(
+        ["git", "-C", str(REPO), "log", *EXPECTED_LOG_OPTS, "--format=%H", "-G", ALLOW_MARKER],
+        capture_output=True,
+        text=True,
+    )
+    if log.returncode != 0:
+        problems.append(f"git log for the inline allow marker failed: {log.stderr.strip()}")
+    elif commits := sorted(set(log.stdout.split())):
+        problems.append(
+            f"{len(commits)} commit(s) add or remove a line holding gitleaks' inline allow "
+            f"marker, first {commits[0][:12]}: that line is exempt from the scan"
+        )
     return problems
 
 
@@ -398,12 +434,15 @@ def main() -> int:
     except RuntimeError as exc:
         print(f"FAIL  {exc}")
         return 1
-    problems = check_config()
+    problems = check_config() + check_suppressions()
     for problem in problems:
-        print(f"FAIL  {CONFIG.name}: {problem}")
+        print(f"FAIL  {problem}")
     if problems:
         return 1
-    print(f"ok    --log-opts is {log_opts!r}; {CONFIG.name} loads the default rules")
+    print(
+        f"ok    --log-opts is {log_opts!r}; {CONFIG.name} loads the default rules; "
+        "no inline allow marker in history and no .gitleaksignore"
+    )
 
     # Planted first, and RETURN before the clean check rather than collecting both
     # results. The list form evaluated BOTH, so a run where the planted secret went
