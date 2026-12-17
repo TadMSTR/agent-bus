@@ -273,7 +273,7 @@ def test_audit_baseline_completed_is_declared_cross_agent():
     assert event_vocab.unknown_event_reason("audit.baseline.completed", "enforce") is None
 
 
-# vikunja#1740 (id 1823): types live code already emitted, declared 2026-12-17. The three
+# vikunja#1740: types live code already emitted, declared 2026-12-17. The three
 # deploy.* types arrive through the producer outbox, which refuses an undeclared type in
 # every mode, so for them a missing declaration means a missing event, not a warning.
 ADDITIVE_2026_12 = [

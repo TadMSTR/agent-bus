@@ -321,7 +321,7 @@ Events that automatically route to `cross-agent` scope regardless of the `scope`
 | `doc-cache.provisional.added` | doc-cache-mcp added a provisional doc to the promotion queue |
 | `posture.drift` / `posture.clean` | Monthly posture-snapshot drift audit: drift dispatched to security, or clean |
 
-High-priority events that also trigger a push notification: `audit.requested`, `task.failed`, `task.routing-failed`, `task.dead-lettered`, `handoff.created`, `task.held`, `deploy.needs_operator`.
+High-priority events: `audit.requested`, `task.failed`, `task.routing-failed`, `task.dead-lettered`, `handoff.created`, `task.held`, `deploy.needs_operator`. One triggers a push notification only when it reaches `fanout()`, that is, when it is logged through the MCP `log_event` tool or drained from a producer outbox. An event written with `agent_bus_client.log_event` appends to the log and is not fanned out, so task-dispatcher's `task.held` and `task.dead-lettered` do not push.
 
 **The lifecycle events are emitted by the component that changes the state**, after the
 write succeeds: task-queue-mcp for task transitions, task-dispatcher for approvals, dead

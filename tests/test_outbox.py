@@ -837,7 +837,7 @@ def test_cr03_a_large_backlog_drains_oldest_first(tmp_path, monkeypatch):
     assert more is True
 
 
-# ── replaying a quarantined file (agent-bus-vocab-additive-2026-12) ───────────────
+# ── replaying a quarantined file (vikunja#1740) ──────────────────────────────────
 
 
 def test_a_quarantined_file_moved_back_unchanged_drains_once_with_its_own_ts(tmp_path, monkeypatch):

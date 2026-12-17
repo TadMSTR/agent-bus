@@ -145,7 +145,7 @@ CROSS_AGENT_EVENTS = frozenset(
         # host-forge-scripts audit-round-ledger.py --summary. Cross-agent: the operator's
         # audit-round review reads it beside subagent.stopped.
         "audit.baseline.completed",
-        # ── Declared 2026-12-17 (agent-bus-vocab-additive-2026-12, vikunja#1740 (id 1823)).
+        # ── Declared 2026-12-17 (vikunja#1740).
         # Each was already emitted by the code named beside it. The three deploy.* types
         # come through the producer outbox, whose validator refuses an undeclared type in
         # every mode, so none of them reached the log: from 2026-11-12 on, 158 sat in
@@ -189,8 +189,11 @@ HIGH_PRIORITY_EVENTS = frozenset(
         # vikunja#557: seventeen audits were dead-lettered with nobody told.
         "task.dead-lettered",
         "handoff.created",
-        # Both mean Ted is needed (vikunja#1740 (id 1823)): a return the dispatcher held
-        # rather than started, and a deploy row that stopped for an operator.
+        # Both mean Ted is needed (vikunja#1740): a return the dispatcher held rather than
+        # started, and a deploy row that stopped for an operator. Only events that reach
+        # fanout() push: those logged through the MCP log_event tool or a producer outbox.
+        # task-dispatcher writes task.held (and task.dead-lettered) through
+        # agent_bus_client.log_event, which does not fan out, so neither pushes today.
         "task.held",
         "deploy.needs_operator",
     }

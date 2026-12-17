@@ -6,7 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
-- **Seven event types that live code already emitted** (vikunja#1740 (id 1823)), each
+- **Seven event types that live code already emitted** (vikunja#1740), each
   declared cross-agent beside a comment naming its emitter:
   - `deploy.failed`, `deploy.refused`, `deploy.needs_operator`: forge-deploy, through its
     producer outbox. The outbox validator refuses an undeclared type in every
@@ -20,7 +20,11 @@ All notable changes to this project will be documented in this file.
     (posture-snapshot.py). These reached the log under `warn` only by the unknown-type
     routing; `enforce` would have dropped them.
 - `task.held` and `deploy.needs_operator` are high priority: both mean Ted is needed. That
-  set only drives the ntfy fan-out, which is off on forge.
+  set only drives the ntfy fan-out, which is off on forge, and only for events that reach
+  `fanout()`: those logged through the MCP `log_event` tool or a producer outbox.
+  `deploy.needs_operator` arrives by the outbox and would push. task-dispatcher writes
+  `task.held` (like `task.dead-lettered`) through `agent_bus_client.log_event`, which
+  appends to the log without fanning out, so neither of those two pushes.
 - `agent-workspace-scan.py`'s `workspace.alert` is deliberately **not** declared: it is a
   `metadata.workspace_event_type` value, and the bus type that scan logs is
   `workspace.drift` / `workspace.healed`.
