@@ -6,26 +6,28 @@ All notable changes to this project will be documented in this file.
 
 ### Security
 
-- **Secret scanning in CI** (`.github/workflows/secret-scan.yml`, repo standard B14). gitleaks
-  8.30.1, pinned by version and SHA-256, scans the full history of every branch, tag and
-  PR head (`refs/pull/*/head`, which GitHub keeps after a branch is deleted) on push to
-  main, on each PR and weekly. `tests/check_gitleaks_gate.py` runs first and fails the job
-  unless the workflow fetches every PR head and its scan step is exactly the one the
-  probe runs. Outside that step the workflow is checked as text: a line holding
-  `GITLEAKS_*` or `working-directory`, or an unquoted `if`, `continue-on-error` or `shell`
-  key, is refused; a quoted key or a name assembled in shell is not seen. The probe also
-  requires that `.gitleaks.toml` holds only the shapes it accepts (the default rules, none
-  disabled or redefined; allowlists scoped to this repo's own rules, an exact fixture value
-  under `tests/`, or an exact rotated value in the commits that hold it, one line or
-  multi-line with `\n`; table and key names spelled exactly), and prints each exemption by
-  scope and length, never its value. Those checks reject a table of known-bad configs and
-  workflow edits and accept a table of good configs. No commit in history may carry
-  gitleaks' inline allow comment and no `.gitleaksignore` may exist. The scan passes
-  `--text` to `git log`, so a path `.gitattributes` marks `-diff` or `binary`, or a file
-  git reads as binary, is still scanned. Every planted synthetic credential (in history
-  only, under `tests/`, in a merge resolution, under a `-diff` or `binary` attribute, in a
-  file holding a NUL byte, and one per homelab rule)
-  turns the scan red while the real tree stays green.
+- **Secret scanning in CI** (`.github/workflows/secret-scan.yml`, repo standard B14).
+  gitleaks 8.30.1, pinned by version and SHA-256, scans the full history of every branch,
+  tag and PR head (`refs/pull/*/head`, which GitHub keeps after a branch is deleted) on push
+  to main, on each PR and weekly. `tests/check_gitleaks_gate.py` runs first and fails the
+  job unless the workflow fetches every PR head and its scan step is exactly the one the
+  probe runs. Outside that step the workflow is checked as text: a line holding `GITLEAKS_*`
+  or `working-directory`, or an `if`, `continue-on-error` or `shell` key at the start of a
+  line, is refused; a quoted key, a key in a flow mapping (`{if: false}`) or a name
+  assembled in shell is not seen. The probe also requires that `.gitleaks.toml` holds only
+  the shapes it accepts (the default rules, none disabled or redefined; allowlists scoped to
+  this repo's own rules, an exact fixture value under `tests/`, or an exact rotated value in
+  the commits that hold it, one line or multi-line with `\n`; table and key names spelled
+  exactly), and prints each exemption by scope and length, never its value. Those checks
+  reject a table of known-bad configs and workflow edits and accept a table of good configs.
+  No commit in history may carry gitleaks' inline allow comment and no `.gitleaksignore` may
+  exist. The scan passes `--text` to `git log`, so a path `.gitattributes` marks `-diff` or
+  `binary`, or a file git reads as binary, is still scanned, unless its path is on gitleaks'
+  default allowlist (images, PDFs and similar; see the workflow header). Content stored in
+  Git LFS is not scanned: history holds only its pointer. Every planted synthetic credential
+  (in history only, under `tests/`, in a merge resolution, under a `-diff` or `binary`
+  attribute, in a file holding a NUL byte, and one per homelab rule) turns the scan red
+  while the real tree stays green.
 - **CodeQL** (`codeql.yml`, F3) for `python` and `actions`, `security-and-quality`, weekly
   as well; **OSSF Scorecard** (`scorecard.yml`, F4), results published; **CODEOWNERS** (F2).
 - **Dependabot** (`.github/dependabot.yml`, F11/F10): `uv` (pyproject.toml and uv.lock

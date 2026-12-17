@@ -16,11 +16,14 @@ So this runs the gate TWO-SIDED, after checking the two things it reads:
            choose no suppression of its own: no inline allow marker in history, no
            .gitleaksignore (workflow_scan, check_config, check_suppressions). A path git
            diffs as binary (a -diff or binary attribute, a NUL byte) is a third one, closed
-           in the scan itself: --text in EXPECTED_LOG_OPTS. workflow_scan and check_config
-           first run over a table of inputs each must reject (self_test), so one that
-           stopped rejecting is seen. Outside the scan step, workflow_scan is a text check
-           of plain spellings (see its docstring): it catches an accidental edit, not one
-           made to get past it, which could as easily delete the probe step.
+           in the scan itself: --text in EXPECTED_LOG_OPTS. A fourth is NOT closed: a path
+           .gitattributes routes through Git LFS (filter=lfs) has only its LFS pointer in
+           history, so neither the scan nor this probe reads its content, and nothing here
+           refuses it. workflow_scan and check_config first run over a table of inputs each
+           must reject (self_test), so one that stopped rejecting is seen. Outside the scan
+           step, workflow_scan is a text check of plain spellings (see its docstring): it
+           catches an accidental edit, not one made to get past it, which could as easily
+           delete the probe step.
   planted  a synthetic credential is committed into a throwaway copy — gitleaks must
            exit with LEAK_EXIT specifically, NOT merely non-zero: gitleaks uses 1 for
            an operational error, so "non-zero" would accept a scan that broke before
@@ -203,20 +206,24 @@ def _code_lines(text: str) -> list[str]:
 
 
 def workflow_scan(text: str) -> list[str]:
-    """Problems with the workflow's scan. Empty means CI runs exactly EXPECTED_SCAN, after
-    fetching every PR head, with nothing in its environment that gitleaks reads.
+    """Problems with the workflow's scan. Empty means the scan step is exactly
+    SCAN_STEP_BODY, a step before it fetches every PR head, and no line of the workflow
+    uses one of the plain spellings below. It does not prove the scan's environment is
+    clean, or that the step runs: see the spellings it does not see.
 
     gitleaks takes its config from GITLEAKS_CONFIG / GITLEAKS_CONFIG_TOML ahead of
     .gitleaks.toml (measured with 8.30.1: a GITLEAKS_CONFIG_TOML that disables a rule turns
     exit 42 into 0 with the command line unchanged). working-directory would move --source.
 
     The scan step's body is compared exactly. The rest of the workflow is checked as text,
-    line by line: a line holding GITLEAKS_ or working-directory, or an unquoted if,
-    continue-on-error or shell key, is refused. Spellings that are not plain text get past
-    it: a quoted key ("if": false), a variable name assembled in shell and written to
-    $GITHUB_ENV, BASH_ENV, a $GITHUB_PATH entry, a GIT_* variable, a step between the probe
-    and the scan. Each is a deliberate edit, by someone who could delete the probe step
-    instead; the gate is not a required check (vikunja#988, vikunja#1102).
+    line by line, comment lines skipped: a line holding GITLEAKS_ or working-directory, or
+    an if, continue-on-error or shell key at the start of a line, is refused. Spellings that
+    are not plain text get past it: a quoted key ("if": false), a key in a flow mapping
+    ({run: ..., if: false}, defaults: {run: {shell: ...}}), a variable name assembled in
+    shell and written to $GITHUB_ENV, BASH_ENV, a $GITHUB_PATH entry, a GIT_* variable, a
+    step between the probe and the scan. Each is a deliberate edit, by someone who could
+    delete the probe step instead; the gate is not a required check (vikunja#988,
+    vikunja#1102).
     """
     lines = _code_lines(text)
     problems = []
@@ -631,6 +638,9 @@ def check_suppressions() -> list[str]:
     A .gitattributes that makes git diff a path as binary is not refused here: --text in
     the scan reads those paths anyway, and a plant under each attribute proves it. The
     history search below runs with the same options, so it sees the marker there too.
+    A filter=lfs attribute is not refused either, and --text does not reach it: the
+    content is in LFS, not in git, and history holds only the pointer. It is outside
+    the scan.
     """
     problems = []
     if (REPO / ".gitleaksignore").exists():
