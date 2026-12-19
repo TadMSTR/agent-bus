@@ -24,6 +24,12 @@ Runs from an installed release, not a checkout (forge deploy-standard-2026-11 p6
 - README "Installation" describes the wheel install (`uv sync --frozen --no-dev --no-editable
   --extra server` into a new venv per version); MCP clients launch `-I -u -m server`.
 
+### Added
+
+- `tests/test_ecosystem.py` evaluates `ecosystem.config.js` with node, as PM2 does, and pins
+  the interpreter, `-I -u -m server`, `interpreter: 'none'`, the cwd and the env file path.
+  Nothing loaded the file before PM2 did, so a reverted path or a dropped `-I` went unnoticed.
+
 ### Removed
 
 - The `agent-bus-reconcile` and `agent-bus-cleanup` PM2 apps. Cron has run both on forge
