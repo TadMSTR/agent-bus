@@ -104,6 +104,27 @@ def test_symlinks_are_never_followed_or_deleted(logs, tmp_path, monkeypatch):
     assert target.exists()
 
 
+def test_a_directory_swapped_for_a_symlink_is_not_followed(logs, tmp_path, monkeypatch):
+    # The logs root passes the lstat check, then is replaced by a symlink before the walk:
+    # fwalk(follow_symlinks=False) refuses it, so nothing outside is touched.
+    monkeypatch.setenv("AGENT_BUS_CROSS_AGENT_RETENTION_DAYS", "0")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = _aged(outside / "2026-01-01-cross-agent.jsonl", 400)
+    real_prune = cleanup.prune
+
+    def swap_then_prune(logs_dir, retention, now):
+        os.rename(logs_dir, tmp_path / "logs-moved")
+        os.symlink(outside, logs_dir)
+        return real_prune(logs_dir, retention, now)
+
+    monkeypatch.setattr(cleanup, "prune", swap_then_prune)
+
+    assert cleanup.main() == 1
+
+    assert target.exists()
+
+
 def test_subdirectories_are_walked_as_find_did(logs, monkeypatch):
     monkeypatch.setenv("AGENT_BUS_SESSION_RETENTION_DAYS", "1")
     sub = logs / "archive"
@@ -158,7 +179,7 @@ def test_a_file_that_cannot_be_deleted_fails_the_run(logs, monkeypatch, capsys):
     real_unlink = os.unlink
 
     def unlink(path, *a, **kw):
-        if str(path) == str(stuck):
+        if os.path.basename(str(path)) == stuck.name:
             raise PermissionError(13, "Permission denied", str(path))
         return real_unlink(path, *a, **kw)
 

@@ -19,7 +19,10 @@ script did:
 
 It is stricter than ``find -delete`` in two ways. It deletes regular files only, and it
 follows no symlink: a symlinked directory is not entered, and a symlink that matches a
-pattern is left alone (the script's ``find`` would have unlinked it). A missing logs
+pattern is left alone (the script's ``find`` would have unlinked it). Every agent can write
+the logs tree, so the walk holds directory fds (``os.fwalk``) and each test and unlink is
+relative to the fd it was listed from: a directory swapped for a symlink mid-run is not
+followed, as ``find`` (fts) does not follow one. A missing logs
 directory, or one that is a symlink, is an error (exit 1, no ``done`` line), as the
 script's ``find`` failed under ``set -e``; so is a retention that is not a non-negative
 integer (exit 2), and any file that could not be deleted (exit 1, after trying the rest).
@@ -59,29 +62,38 @@ def expired(mtime: float, now: float, days: int) -> bool:
 
 
 def prune(logs_dir: Path, retention: dict[str, int], now: float) -> tuple[int, list[str]]:
-    """Delete expired log files under logs_dir. Returns (deleted, errors)."""
+    """Delete expired log files under logs_dir. Returns (deleted, errors).
+
+    fd-relative throughout: fwalk with follow_symlinks=False refuses a top or a subdirectory
+    that is (or became) a symlink, and lstat/unlink name the entry within its directory fd.
+    """
     deleted = 0
     errors: list[str] = []
+    walked = False
 
     def walk_error(err: OSError) -> None:
         errors.append(f"cannot read {err.filename}: {err.strerror}")
 
-    for dirpath, _dirnames, filenames in os.walk(logs_dir, onerror=walk_error, followlinks=False):
+    for dirpath, _dirnames, filenames, dirfd in os.fwalk(
+        logs_dir, onerror=walk_error, follow_symlinks=False
+    ):
+        walked = True
         for name in filenames:
             days = next((d for suffix, d in retention.items() if name.endswith(suffix)), None)
             if days is None:
                 continue
-            path = os.path.join(dirpath, name)
             try:
-                st = os.lstat(path)
+                st = os.lstat(name, dir_fd=dirfd)
                 if not stat.S_ISREG(st.st_mode) or not expired(st.st_mtime, now, days):
                     continue
-                os.unlink(path)
+                os.unlink(name, dir_fd=dirfd)
                 deleted += 1
             except FileNotFoundError:
                 continue
             except OSError as e:
-                errors.append(f"cannot delete {path}: {e.strerror}")
+                errors.append(f"cannot delete {os.path.join(dirpath, name)}: {e.strerror}")
+    if not walked and not errors:
+        errors.append(f"{logs_dir} is not a directory")
     return deleted, errors
 
 
