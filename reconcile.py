@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 reconcile.py — scan ~/.claude/comms/artifacts/ for files not yet in today's cross-agent log.
-Runs every 5 minutes from cron (the PM2 entry in ecosystem.config.js is not started). Writes
+Runs every 5 minutes from cron, as ``python3 -I -u -m reconcile`` from the installed release. Writes
 directly to JSONL (not via MCP) since it IS the agent-bus reconciliation path.
 
 A directory that contains a ``.reconcile-ignore`` file is collapsed to one event: the marker

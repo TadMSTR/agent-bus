@@ -2,6 +2,39 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.9.0] — 2026-12-19
+
+Runs from an installed release, not a checkout (forge deploy-standard-2026-11 p6d).
+
+### Changed
+
+- **`cleanup.sh` is now `cleanup.py`**, a stdlib module run as `python3 -I -m cleanup`. A
+  shell script isn't a py-module, so the wheel couldn't carry it and cron had to `cd` into a
+  checkout to run it. Same variables, defaults and final `done` line; an empty variable still
+  means the default (forge's crontab sets all three to `''`); the age test is still
+  `find -mtime +N`. It is stricter in two ways: it deletes regular files only and follows no
+  symlink, and a retention that isn't a non-negative integer exits 2 before deleting anything.
+- **`ecosystem.config.js` names absolute paths and nothing else.** The server runs as
+  `/opt/venvs/agent-bus/current/bin/python3 -I -u -m server` (the release `forge-deploy`
+  builds), cwd `/opt/venvs/agent-bus`. `-u` because `-I` ignores `PYTHONUNBUFFERED`. The file
+  no longer uses `__dirname`, so it can be loaded from a copy with a clean environment.
+- **The env file moved out of the checkout**, from `.env` beside the ecosystem file to
+  `~/.secrets/agent-bus.env`. Same format and keys. A missing file means an empty
+  `NATS_AGENT_BUS_PASSWORD`, which disables publishing.
+- README "Installation" describes the wheel install (`uv sync --frozen --no-dev --no-editable
+  --extra server` into a new venv per version); MCP clients launch `-I -u -m server`.
+
+### Removed
+
+- The `agent-bus-reconcile` and `agent-bus-cleanup` PM2 apps. Cron has run both on forge
+  since deploy-standard-2026-11 p4; loading the whole ecosystem file would have run them
+  twice.
+
+### Security
+
+- `uv.lock`: filelock 4.2.5 → 4.7.0 (dev-only, through pip-audit's `cachecontrol[filecache]`;
+  30 advisories, fixed in 4.3.0). The `server` runtime set is unchanged.
+
 ## [0.8.0] — 2026-12-17
 
 ### Added

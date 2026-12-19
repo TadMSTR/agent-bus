@@ -29,8 +29,8 @@ agent-bus/
   nats_publisher.py      Persistent NATS connection on a background thread
   agent_bus_client.py    Direct JSONL writer for non-MCP callers (PM2 cron jobs)
   reconcile.py           Scans the artifacts dir for files with no logged event
-  cleanup.sh             Prune old JSONL log files
-  ecosystem.config.js    PM2 process config
+  cleanup.py             Prune old JSONL log files (daily, cron)
+  ecosystem.config.js    PM2 process config (server only; env from ~/.secrets/agent-bus.env)
   pyproject.toml         deps: fastmcp, cryptography, nats-py
   tests/                 pytest tests
 ```
@@ -62,8 +62,8 @@ ntfy and webhook delivery shell out to `curl`; there is no HTTP client dependenc
 | `AGENT_BUS_FEDERATION_INTERVAL`    | `30`                | Seconds between federation cycles                    |
 | `AGENT_BUS_FEDERATION_MAX_EVENTS`  | `500`               | Cap on events published per cycle                    |
 | `AGENT_BUS_FEDERATION_MAX_SECONDS` | `10`                | Wall-clock cap per cycle                             |
-| `AGENT_BUS_CROSS_AGENT_RETENTION_DAYS` | `90`            | `cleanup.sh` retention for cross-agent logs          |
-| `AGENT_BUS_SESSION_RETENTION_DAYS` | `30`                | `cleanup.sh` retention for session logs              |
+| `AGENT_BUS_CROSS_AGENT_RETENTION_DAYS` | `90`            | `cleanup.py` retention for cross-agent logs          |
+| `AGENT_BUS_SESSION_RETENTION_DAYS` | `30`                | `cleanup.py` retention for session logs              |
 
 ## Key architecture decisions
 

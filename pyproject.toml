@@ -1,6 +1,6 @@
 [project]
 name = "agent-bus"
-version = "0.8.0"
+version = "0.9.0"
 description = "Inter-agent event bus with hash-chained JSONL logs and NATS federation"
 requires-python = ">=3.11"
 # EMPTY ON PURPOSE. The client path — agent_bus_client -> event_log -> event_vocab — is
@@ -11,12 +11,12 @@ requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
-# WHAT THE LIVE SERVER RUNS. ecosystem.config.js runs server.py from this source tree with
-# venv/bin/python3, and agent-bus is not installed as a distribution in its own venv. The
-# venv is built from uv.lock with this extra and nothing else:
-#     uv sync --frozen --no-install-project --extra server --python /usr/bin/python3.13
-# uv.lock is the contract; requirements.txt was deleted in v0.6.0 when the deploy moved
-# off it. See README "Installation".
+# WHAT THE LIVE SERVER RUNS. Since 0.9.0 the deploy installs agent-bus itself, as a wheel,
+# into a fresh venv built from uv.lock with this extra and nothing else:
+#     uv sync --frozen --no-dev --no-editable --extra server
+# and runs `python3 -I -u -m server` from that venv (ecosystem.config.js). uv.lock is the
+# contract; requirements.txt was deleted in v0.6.0 when the deploy moved off it. See README
+# "Installation".
 server = [
     # Capped below 4: 4.x is a major this server has never run on. uv.lock pins what is
     # tested and deployed; the CI `latest` job resolves the newest versions these ranges
@@ -77,6 +77,7 @@ build-backend = "setuptools.build_meta"
 py-modules = [
     "server",
     "reconcile",
+    "cleanup",
     "agent_bus_client",
     "event_log",
     "event_vocab",
@@ -96,6 +97,7 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
 known-first-party = [
     "server",
     "reconcile",
+    "cleanup",
     "agent_bus_client",
     "event_log",
     "event_vocab",
