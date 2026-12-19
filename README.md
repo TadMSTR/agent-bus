@@ -44,10 +44,10 @@ graph TB
     Server -->|"high-priority events"| Ntfy["ntfy alert"]
     Server -->|"WEBHOOK_EVENTS filter"| Webhook["HTTP webhook"]
 
-    subgraph Background["Background Processes (PM2)"]
+    subgraph Background["Background (PM2 server · cron)"]
         Fed["federation loop · every 30s\ncursor-based gap-fill → NATS"]
-        Rec["reconcile.py · every 5 min\nscan artifacts → artifact.untracked"]
-        Clean["cleanup.sh · daily\nprune logs per retention policy"]
+        Rec["reconcile.py · every 5 min (cron)\nscan artifacts → artifact.untracked"]
+        Clean["cleanup.py · daily (cron)\nprune logs per retention policy"]
     end
 
     Logs -->|"file+offset cursor"| Fed --> NATS
@@ -66,84 +66,76 @@ graph TB
 | `nats_publisher.py` | Persistent NATS connection on a background thread |
 | `agent_bus_client.py` | Direct JSONL writer for non-MCP callers (see [Non-MCP Callers](#non-mcp-callers)) |
 | `reconcile.py` | Scans the artifacts directory for files with no logged event |
+| `cleanup.py` | Prunes JSONL logs past their retention window (replaced `cleanup.sh` in 0.9.0) |
 
 ## Installation
 
-agent-bus is not published to PyPI, and the server is not installed as a package at all: PM2
-runs `server.py` from the checkout with `venv/bin/python3`. The venv holds only the server's
-dependencies, installed from the committed `uv.lock` so the set is the one CI tested and
-audited. Install from a checkout of a release tag, with [uv](https://docs.astral.sh/uv/).
+agent-bus is not published to PyPI. Since 0.9.0 it is installed as a wheel into a venv of its
+own, built from the committed `uv.lock` with the `server` extra, so the dependency set is the
+one CI tested and audited. Every entry point runs from that venv by module name:
+`python3 -I -u -m server` (the MCP server and the PM2 service), `-I -u -m reconcile` and
+`-I -m cleanup` (cron). `-I` keeps the working directory and `PYTHON*` variables out of
+`sys.path`; it also ignores `PYTHONUNBUFFERED`, hence `-u`. Nothing runs from a checkout.
 
-Save this as a script and run it with `bash`. Don't paste it into a shell: every check ends
-the run on failure, and that only works under `set -e` in a script.
+**On forge**, `forge-deploy agent-bus` does this: it builds each release from `git archive`
+of a cleared commit into `/opt/venvs/agent-bus/releases/<sha>` and moves the `current`
+symlink, which is the path PM2, the brokers' manifests and cron name. A new release needs a
+restart of the service and of every broker that spawns the server over stdio; a change to
+`ecosystem.config.js` needs a PM2 recreate, because PM2 resolves `script` once.
+
+**Elsewhere**, with [uv](https://docs.astral.sh/uv/): save this as a script and run it with
+`bash`. Don't paste it into a shell: every check ends the run on failure, and that only works
+under `set -e` in a script.
 
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
-VERSION=0.7.0
-REPO=~/repos/agent-bus
-PY=/usr/bin/python3.13
+VERSION=0.9.0
+SRC=$(mktemp -d)
+VENV=/opt/venvs/agent-bus/v$VERSION   # a new directory per version
 die() { echo "install: $*" >&2; exit 1; }
+trap 'rm -rf "$SRC"' EXIT
 
-[ -d "$REPO/.git" ] || git clone https://github.com/TadMSTR/agent-bus "$REPO"
-cd "$REPO" || die "cannot enter $REPO"
-git fetch --tags origin
-git checkout --quiet "v$VERSION"
-
-# 1. The checkout is exactly the release tag on the remote, and nothing else. The
-#    checkout IS the deployed code, so this is the code check. Python loads an imported
-#    module from __pycache__ whenever the cached header's source mtime and size match,
-#    and `git status` does not show ignored files: bytecode left in the tree would run in
-#    place of the source and pass a plain clean-tree test. Remove it and the tool caches,
-#    then refuse anything left except the venv and .env files.
-find . -path ./venv -prune -o \( -name __pycache__ -o -name '*.py[co]' \) -print0 \
-  | xargs -0 -r rm -rf --
-rm -rf .pytest_cache .ruff_cache .coverage htmlcov build dist ./*.egg-info
-status=$(git status --porcelain --ignored)
-extra=$(printf '%s\n' "$status" | grep -vxE '(!! (venv/|\.env|\.env\.[^/]+))?' || true)
-[ -z "$extra" ] || die "checkout holds more than v$VERSION; remove these first:
-$extra"
-# The peeled line (^{}) is listed last for an annotated tag; a lightweight tag has one line.
-tag=$(git ls-remote origin "refs/tags/v$VERSION" "refs/tags/v$VERSION^{}" | tail -n1 | cut -f1)
+# 1. The source is exactly the release tag on the remote. The peeled line (^{}) is listed
+#    last for an annotated tag; a lightweight tag has one line.
+git clone --quiet --depth 1 --branch "v$VERSION" https://github.com/TadMSTR/agent-bus "$SRC"
+tag=$(git -C "$SRC" ls-remote origin "refs/tags/v$VERSION" "refs/tags/v$VERSION^{}" \
+  | tail -n1 | cut -f1)
 [ -n "$tag" ] || die "tag v$VERSION is not on origin"
-[ "$(git rev-parse HEAD)" = "$tag" ] || die "HEAD is not origin's v$VERSION ($tag)"
+[ "$(git -C "$SRC" rev-parse HEAD)" = "$tag" ] || die "HEAD is not origin's v$VERSION ($tag)"
 
-# 2. Build a fresh venv at the path the service runs from. Stop the service and move
-#    the old venv aside first; this refuses to build over one. Pin the interpreter: uv
-#    otherwise prefers a Python it manages itself, which `uv python` can later remove or
-#    replace under a running service. --no-install-project installs the [server]
-#    dependencies and not agent-bus itself: the service runs from the source tree, and an
-#    installed copy would sit unused in site-packages and misreport the version.
-[ ! -e venv ] || die "venv/ exists: stop the service and move it aside first"
-UV_PROJECT_ENVIRONMENT="$REPO/venv" \
-  uv sync --frozen --no-install-project --extra server --python "$PY"
+# 2. Build a fresh venv at its final path (a venv's scripts embed their path), with the
+#    system interpreter: uv otherwise prefers a Python it manages itself, which `uv python`
+#    can later remove or replace under a running service. --no-editable installs agent-bus
+#    as a wheel, so the venv does not depend on $SRC, which is deleted on exit.
+[ ! -e "$VENV" ] || die "$VENV exists; pick a new path"
+(cd "$SRC" && UV_PROJECT_ENVIRONMENT="$VENV" UV_PYTHON_PREFERENCE=only-system \
+  uv sync --frozen --no-dev --no-editable --extra server)
 
-# 3. The venv is exactly the lock (no missing, extra or different package), and the
-#    modules import from the checkout.
-UV_PROJECT_ENVIRONMENT="$REPO/venv" \
-  uv sync --frozen --no-install-project --extra server --python "$PY" --check \
-  || die "venv does not match uv.lock"
-venv/bin/python3 -c "import server, reconcile, outbox, nats_publisher" \
-  || die "server modules do not import"
-echo "install: agent-bus v$VERSION ready; restart the service and its stdio clients"
+# 3. The venv imports every entry point and reports the release version.
+got=$("$VENV/bin/python3" -I -c 'import importlib.metadata as m, server, reconcile, cleanup
+print(m.version("agent-bus"))') || die "modules do not import"
+[ "$got" = "$VERSION" ] || die "installed $got, expected $VERSION"
+echo "install: agent-bus v$VERSION in $VENV; point the service and its stdio clients at it"
 ```
 
-Build a fresh venv rather than installing into an existing one: an install into an existing
-venv keeps whatever older dependency versions it finds there, if they still satisfy the
-declared ranges. Build at the final path rather than building elsewhere and moving it: the
-venv's scripts embed its path. A uv-built venv has no `pip`. Stop the service before
-replacing its venv, and restart it after step 3. Every MCP client that spawns `server.py`
-over stdio uses the same venv, so restart those clients too.
+Build a fresh venv for each version rather than installing into an existing one: an install
+into an existing venv keeps whatever older dependency versions it finds there, if they still
+satisfy the declared ranges. Point a stable path (a symlink such as forge's `current`) at the
+new venv, then restart the service and every MCP client that spawns the server.
 
 CI audits the locked set on every push and weekly, but nothing reads a scheduled run's
 result unless you watch it, and GitHub disables a public repository's scheduled workflows
 after 60 days without activity. Audit the deployed venv where it runs as well (for example
-`pip-audit --path venv/lib/python3.13/site-packages`).
+`pip-audit --path <venv>/lib/python3.13/site-packages`).
 
-Register with PM2:
+Register with PM2. `ecosystem.config.js` names forge's paths (`/opt/venvs/agent-bus/current`)
+and reads its settings from `~/.secrets/agent-bus.env` (0600, `KEY=value` lines as in
+`.env.example`); change `ROOT` if your venv lives elsewhere. It registers only the server:
+run reconcile and cleanup from cron.
 
 ```bash
-pm2 start ecosystem.config.js
+pm2 start ecosystem.config.js --only agent-bus
 pm2 save
 ```
 
@@ -153,8 +145,8 @@ Configure as an MCP server in your Claude Desktop or Claude Code settings:
 {
   "mcpServers": {
     "agent-bus": {
-      "command": "/path/to/agent-bus/venv/bin/python3",
-      "args": ["/path/to/agent-bus/server.py"],
+      "command": "/opt/venvs/agent-bus/current/bin/python3",
+      "args": ["-I", "-u", "-m", "server"],
       "env": {
         "NATS_URL": "nats://localhost:4222",
         "NTFY_URL": "https://your-ntfy-server/your-topic"
@@ -189,7 +181,7 @@ Configure as an MCP server in your Claude Desktop or Claude Code settings:
 | `AGENT_BUS_OUTBOXES` | — | Producer outbox roots and the sources each may write as. Unset means this process drains nothing. See [Producer Outboxes](#producer-outboxes) |
 | `AGENT_BUS_OUTBOX_INTERVAL` | `2` | Seconds between drain cycles, clamped to 0.2–5 |
 
-Copy `.env.example` to `.env` and fill in the values you need. Blank values use the defaults shown above.
+The PM2 service reads these from `~/.secrets/agent-bus.env` (see `.env.example`; keep it 0600, it holds the NATS password). Blank values use the defaults shown above. MCP clients pass them in their own `env` block.
 
 ## MCP Tools
 

@@ -169,4 +169,4 @@ jobs:
           UV_PROJECT_ENVIRONMENT=/tmp/server uv sync --frozen --no-install-project --extra server
           uv pip install -q -p /tmp/server --no-deps dist/*.whl
           cd /tmp
-          server/bin/python -c "import server, reconcile, agent_bus_client, event_log, event_vocab, nats_publisher, outbox"
+          server/bin/python -c "import server, reconcile, cleanup, agent_bus_client, event_log, event_vocab, nats_publisher, outbox"
