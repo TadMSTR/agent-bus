@@ -90,7 +90,7 @@ under `set -e` in a script.
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
-VERSION=0.9.0
+VERSION=0.9.1
 SRC=$(mktemp -d)
 VENV=/opt/venvs/agent-bus/v$VERSION   # a new directory per version
 die() { echo "install: $*" >&2; exit 1; }
@@ -157,6 +157,49 @@ Configure as an MCP server in your Claude Desktop or Claude Code settings:
 ```
 
 `NATS_URL` and `NTFY_URL` are optional — the server operates without them (local JSONL log only).
+
+### Pinning the client from a release
+
+From v0.9.1, every release carries the wheel and a `SHA256SUMS` file. A caller that wants only
+the client (see [Non-MCP Callers](#non-mcp-callers)) can depend on the release asset instead of
+a git ref:
+
+```toml
+[project.optional-dependencies]
+bus = [
+    "agent-bus @ https://github.com/TadMSTR/agent-bus/releases/download/v0.9.1/agent_bus-0.9.1-py3-none-any.whl",
+]
+```
+
+`uv lock` records the wheel's sha256, so `uv sync --frozen` installs exactly those bytes, and
+`uv sync --no-build` accepts it, which it refuses for a git source. Releases before v0.9.1 have
+no assets. The release workflow never replaces an asset with different bytes, so the hash in a
+lock stays valid. GitHub doesn't enforce that: anyone with write access could replace an asset
+by hand, and a lock whose hash no longer matches then fails the install rather than install it.
+
+To check a wheel before you lock it, rebuild it from the tag. The build is reproducible: the
+backend is hash-pinned in `build-constraints.txt`, `SOURCE_DATE_EPOCH` is the tagged commit's
+committer time, and the source tree is extracted from the commit under umask 022. The wheel
+records the mode of each file it copies, so a tree written under umask 027 changes the bytes.
+
+```bash
+VERSION=0.9.1
+d=$(mktemp -d)
+(
+  set -euo pipefail
+  umask 022
+  git clone --quiet --depth 1 --branch "v$VERSION" https://github.com/TadMSTR/agent-bus "$d/repo"
+  cd "$d/repo"
+  mkdir "$d/src"
+  git archive HEAD | tar -x --no-same-permissions -C "$d/src"
+  SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) uv build "$d/src" --wheel \
+    --build-constraints build-constraints.txt --require-hashes -o "$d/out"
+)
+sha256sum "$d"/out/*.whl   # equals the release's SHA256SUMS line
+```
+
+Each release wheel also has a build-provenance attestation. With an authenticated `gh`:
+`gh attestation verify agent_bus-$VERSION-py3-none-any.whl --repo TadMSTR/agent-bus`.
 
 ## Environment Variables
 

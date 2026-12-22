@@ -37,6 +37,7 @@ jobs:
           # Without this the SHA-pinned action fetches the latest uv. Move it by hand,
           # in every job, alongside a `uv lock` refresh.
           version: "0.13.4"
+          checksum: "2b428396f12572d4429cf210ca234dd599a33b3af0958a4d5ed569d63e3f344f" # as in release.yml
       # FROM THE LOCK. `--frozen` installs exactly uv.lock and fails rather than
       # re-resolve, so a green run is evidence about the set that is deployed.
       # dev AND server: conftest.py imports `server` at module scope, so the whole
@@ -70,6 +71,7 @@ jobs:
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           version: "0.13.4"
+          checksum: "2b428396f12572d4429cf210ca234dd599a33b3af0958a4d5ed569d63e3f344f" # as in release.yml
       - name: Resolve and install the newest allowed set
         env:
           UV_PYTHON: ${{ steps.py.outputs.python-path }}
@@ -101,6 +103,7 @@ jobs:
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           version: "0.13.4"
+          checksum: "2b428396f12572d4429cf210ca234dd599a33b3af0958a4d5ed569d63e3f344f" # as in release.yml
       # A committed lock nobody checks is a stale file that looks like a pin.
       - name: Lockfile is in sync with pyproject.toml
         run: uv lock --check
@@ -139,12 +142,15 @@ jobs:
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           version: "0.13.4"
+          checksum: "2b428396f12572d4429cf210ca234dd599a33b3af0958a4d5ed569d63e3f344f" # as in release.yml
 
       # build-backend was an invalid string from May until 2026-08-19 and nothing
       # caught it, because CI only ever installed requirements.txt. This step is that
       # gap closed: it fails if the package cannot be built and imported.
+      # Built the way release.yml builds it: the backend hash-pinned by
+      # build-constraints.txt, so a PR that breaks the release build fails here first.
       - name: Build wheel
-        run: uv build --wheel
+        run: uv build --wheel --build-constraints build-constraints.txt --require-hashes
 
       # SPLIT IN TWO SINCE v0.3.1, and the bare-wheel half is load-bearing. It installs
       # the artifact with NO extras and imports only the client path, so it fails if a
