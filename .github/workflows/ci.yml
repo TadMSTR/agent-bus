@@ -143,8 +143,10 @@ jobs:
       # build-backend was an invalid string from May until 2026-08-19 and nothing
       # caught it, because CI only ever installed requirements.txt. This step is that
       # gap closed: it fails if the package cannot be built and imported.
+      # Built the way release.yml builds it: the backend hash-pinned by
+      # build-constraints.txt, so a PR that breaks the release build fails here first.
       - name: Build wheel
-        run: uv build --wheel
+        run: uv build --wheel --build-constraints build-constraints.txt --require-hashes
 
       # SPLIT IN TWO SINCE v0.3.1, and the bare-wheel half is load-bearing. It installs
       # the artifact with NO extras and imports only the client path, so it fails if a

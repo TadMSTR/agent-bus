@@ -1,0 +1,20 @@
+# Build constraints for the agent-bus wheel (v0.9.1).
+#
+# CI and the release workflow both build with
+#   uv build --wheel --build-constraints build-constraints.txt --require-hashes
+# so the build backend is exactly this setuptools, from an archive with one of these hashes,
+# never whatever the index serves that day. pyproject.toml's `requires` pins the version;
+# this file adds the hash. Move both together.
+#
+# The hashes are PyPI's published sha256 for setuptools 84.2.1 (sdist, then wheel), and match
+# host-forge/scripts scripts/config/venv-uv-build-constraints.txt. Regenerate with
+#   printf 'setuptools==84.2.1\n' > in.txt
+#   uv pip compile in.txt --generate-hashes --python-version 3.13 --no-header -o build-constraints.txt
+# then put this header back on top.
+#
+# A release wheel is reproducible from its tag: the same backend, SOURCE_DATE_EPOCH set to the
+# tagged commit's committer time, and umask 022 (zip entries carry file modes). See README
+# "Pinning the client from a release".
+setuptools==84.2.1 \
+    --hash=sha256:3ff8b3b5492a0aa66960f4419365a86b84e013070d4313e4d4a6894f5d64d6bc \
+    --hash=sha256:ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2

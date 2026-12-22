@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.9.1] — 2026-12-22
+
+Releases ship a wheel (forge task-dispatcher-venv-uv-2026-12 p1). No runtime change.
+
+### Changed
+
+- **Every release carries `agent_bus-<version>-py3-none-any.whl` and `SHA256SUMS`.**
+  `release.yml` builds the wheel reproducibly (setuptools hash-pinned by the new
+  `build-constraints.txt`, `SOURCE_DATE_EPOCH` set to the tagged commit's time, `umask 022`),
+  verifies it against the tag (checksum, `METADATA` version, the bare and server-extra installs
+  from `ci.yml`), attests its build provenance, and attaches both files to the release. Consumers
+  can pin the client by the asset URL with its hash in `uv.lock`, which works under
+  `uv sync --no-build` where a git source doesn't. Releases before 0.9.1 have no assets.
+- **The workflow no longer creates the release.** githost-mcp's `release` tool writes it right
+  after pushing the tag, and the old workflow raced it. `release.yml` now waits up to 5 minutes
+  for the authored release; if none appears, it creates a draft with placeholder notes, and it
+  never publishes one. A re-run refuses to replace assets whose checksum differs.
+- `ci.yml` builds the wheel with the same hash-pinned backend as the release.
+- README "Installation": pinning the client from a release, and checking the wheel.
+
 ## [0.9.0] — 2026-12-19
 
 Runs from an installed release, not a checkout (forge deploy-standard-2026-11 p6d).

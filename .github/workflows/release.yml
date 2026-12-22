@@ -1,40 +1,205 @@
 name: Release
 
+# THE ASSET CONTRACT. Every release from v0.9.1 on carries exactly two assets:
+#
+#     agent_bus-<version>-py3-none-any.whl
+#     SHA256SUMS
+#
+# Consumers pin the wheel by URL with its sha256 in their uv.lock (task-dispatcher's `bus`
+# extra is the first), so RENAMING AN ASSET, OR REBUILDING AN EXISTING RELEASE INTO DIFFERENT
+# BYTES, BREAKS EVERY CONSUMER'S LOCK. The wheel is reproducible from its tag: the backend is
+# hash-pinned (build-constraints.txt), SOURCE_DATE_EPOCH is the tagged commit's committer time
+# and the build runs under umask 022, because zip entries carry file modes. A re-run on an old
+# tag rebuilds the same bytes, and `attach` refuses to replace an asset whose checksum differs.
+# Releases before v0.9.1 have no assets, and nothing backfills them.
+#
+# THE RELEASE IS AUTHORED, NOT CREATED HERE. githost-mcp's `release` tool pushes the tag and
+# then writes the release with its notes, seconds later. Up to v0.9.0 this workflow created the
+# release itself and raced it. Now `attach` waits for the authored release and adds the assets.
+# If none appears, it creates a DRAFT with placeholder notes: it never publishes, and it never
+# generates notes. (scribe's release.yml is the exemplar.)
+
 on:
   push:
     tags:
       - "v*"
 
-# Least privilege at the top level; the one job that publishes escalates below.
+# Least privilege at the workflow level, escalated per job below. Only `attach` writes, and it
+# does not check out.
 permissions:
   contents: read
 
 jobs:
-  release:
-    name: Create GitHub Release
+  build:
+    name: Build the wheel
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # This job holds contents: write; leave no token in .git/config. gh reads
-          # GH_TOKEN from the step env instead.
+          # No token left in .git/config for later steps to read.
           persist-credentials: false
-
-      # gh is preinstalled on the runner, so no third-party action holds this job's
-      # contents: write token.
-      - name: Create release
+      - id: py
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          # The version ci.yml pins. Move it there and here together.
+          version: "0.13.4"
+      # The recipe README "Pinning the client from a release" gives for a rebuild. Change one,
+      # change the other: a rebuild that differs from the release is indistinguishable from a
+      # tampered asset.
+      - name: Build reproducibly
         env:
-          GH_TOKEN: ${{ github.token }}
+          UV_PYTHON: ${{ steps.py.outputs.python-path }}
+        run: |
+          set -euo pipefail
+          umask 022
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          uv build --wheel --build-constraints build-constraints.txt --require-hashes -o dist
+          cd dist
+          sha256sum agent_bus-*.whl > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  # BETWEEN BUILD AND ATTACH, DELIBERATELY. The job that attaches is not the job that built,
+  # and it trusts a downloaded artifact. This one checks that artifact against the tag before
+  # anything is published: the checksum, the version, and the same two installs ci.yml runs.
+  verify:
+    name: Verify the wheel against the tag
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      # Checked out for uv.lock: the server-extra install below is built from it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: py
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          version: "0.13.4"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      - name: Exactly the contracted assets, at the tag's version
+        env:
           TAG_NAME: ${{ github.ref_name }}
         run: |
-          if gh release view "${TAG_NAME}" &>/dev/null; then
-            echo "Release ${TAG_NAME} already exists; nothing to do."
+          set -euo pipefail
+          version="${TAG_NAME#v}"
+          wheel="agent_bus-${version}-py3-none-any.whl"
+          got=$(find dist -mindepth 1 -maxdepth 1 -printf '%f\n' | sort | tr '\n' ' ')
+          want=$(printf '%s\n' "$wheel" SHA256SUMS | sort | tr '\n' ' ')
+          [ "$got" = "$want" ] || { echo "::error::dist/ holds '$got', expected '$want'"; exit 1; }
+          (cd dist && sha256sum -c SHA256SUMS)
+          meta=$(python3 -I -c 'import sys, zipfile
+          z = zipfile.ZipFile(sys.argv[1])
+          names = [n for n in z.namelist() if n.endswith(".dist-info/METADATA")]
+          assert len(names) == 1, names
+          print(next(l for l in z.read(names[0]).decode().splitlines() if l.startswith("Version: "))[9:])' "dist/$wheel")
+          [ "$meta" = "$version" ] || { echo "::error::wheel METADATA says $meta, tag says $version"; exit 1; }
+          echo "verified: $wheel, version $meta"
+
+      # The bare-wheel half of ci.yml's build job: the client path needs no extras.
+      - name: Install the bare wheel — the client path must need no extras
+        env:
+          UV_PYTHON: ${{ steps.py.outputs.python-path }}
+        run: |
+          cd /tmp
+          uv venv -q bare
+          uv pip install -q -p bare "$GITHUB_WORKSPACE"/dist/*.whl
+          bare/bin/python -c "import agent_bus_client, event_log, event_vocab, outbox"
+          bare/bin/python -c "import importlib.util as u, sys; p=[m for m in ('fastmcp','cryptography','nats') if u.find_spec(m)]; sys.exit('bare wheel pulled in server deps: '+repr(p)) if p else None"
+
+      # The server half: the locked [server] set, then this wheel with --no-deps.
+      - name: Install the locked server extra and import every module
+        env:
+          UV_PYTHON: ${{ steps.py.outputs.python-path }}
+        run: |
+          UV_PROJECT_ENVIRONMENT=/tmp/server uv sync --frozen --no-install-project --extra server
+          uv pip install -q -p /tmp/server --no-deps dist/*.whl
+          cd /tmp
+          server/bin/python -c "import server, reconcile, cleanup, agent_bus_client, event_log, event_vocab, nats_publisher, outbox"
+
+  attach:
+    name: Attest and attach to the release
+    runs-on: ubuntu-latest
+    needs: [build, verify]
+    permissions:
+      contents: write # gh release upload / the draft fallback
+      id-token: write # the provenance attestation's signing certificate
+      attestations: write # store the attestation
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      # SLSA build provenance for the wheel, checkable with
+      #   gh attestation verify <wheel> --repo TadMSTR/agent-bus
+      # It complements the rebuild and doesn't replace it: a rebuild from the tag that
+      # matches SHA256SUMS needs no trust in this runner.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/agent_bus-*.whl
+
+      # gh is preinstalled on the runner, so no third-party action holds contents: write.
+      - name: Attach to the authored release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # The `release` tool writes the release seconds after pushing the tag. Wait up to
+          # 5 minutes for it.
+          found=no
+          for _ in $(seq 1 20); do
+            if gh release view "${TAG_NAME}" >/dev/null 2>&1; then found=yes; break; fi
+            sleep 15
+          done
+
+          if [ "$found" = yes ]; then
+            # A re-run must not swap a consumer-pinned asset for different bytes. If the
+            # release already carries a SHA256SUMS, ours must be identical, or nothing is
+            # uploaded: a differing rebuild is a reproducibility failure to investigate.
+            mkdir -p existing
+            if gh release download "${TAG_NAME}" -p SHA256SUMS -D existing 2>/dev/null; then
+              if ! cmp -s existing/SHA256SUMS dist/SHA256SUMS; then
+                echo "::error::${TAG_NAME} already carries a different SHA256SUMS. Not replacing it."
+                diff existing/SHA256SUMS dist/SHA256SUMS || true
+                exit 1
+              fi
+              echo "Release ${TAG_NAME} already carries these exact bytes; re-uploading them."
+            fi
+            gh release upload "${TAG_NAME}" dist/agent_bus-*.whl dist/SHA256SUMS --clobber
           else
+            # Reaching here means a tag was pushed with no release written for it: a process
+            # slip, not an error. Keep the verified assets in a DRAFT that says so, rather than
+            # discard them or publish an unfinished release.
+            echo "::warning::Release ${TAG_NAME} does not exist after 5 minutes. Creating a" \
+                 "DRAFT with placeholder notes. Write the notes by hand and publish it; this" \
+                 "workflow does not generate notes and does not publish."
             gh release create "${TAG_NAME}" \
+              dist/agent_bus-*.whl dist/SHA256SUMS \
               --title "${TAG_NAME}" \
-              --notes "See [CHANGELOG.md](https://github.com/TadMSTR/agent-bus/blob/main/CHANGELOG.md) for what's in this release." \
-              --verify-tag
+              --draft \
+              --verify-tag \
+              --notes "_Draft: release notes not yet written. Do not publish as-is._
+
+          A \`${TAG_NAME}\` tag was pushed with no release written for it. The assets here were
+          built, verified and attested by \`.github/workflows/release.yml\`. Write the notes
+          (see CHANGELOG.md and the previous releases), then publish.
+
+          If this tag was pushed by mistake, delete the tag and this draft."
           fi
