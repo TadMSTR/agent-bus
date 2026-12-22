@@ -173,22 +173,26 @@ bus = [
 
 `uv lock` records the wheel's sha256, so `uv sync --frozen` installs exactly those bytes, and
 `uv sync --no-build` accepts it, which it refuses for a git source. Releases before v0.9.1 have
-no assets. A release's assets are never rebuilt into different bytes, so the hash in a lock
-stays valid.
+no assets. The release workflow never replaces an asset with different bytes, so the hash in a
+lock stays valid. GitHub doesn't enforce that: anyone with write access could replace an asset
+by hand, and a lock whose hash no longer matches then fails the install rather than install it.
 
 To check a wheel before you lock it, rebuild it from the tag. The build is reproducible: the
 backend is hash-pinned in `build-constraints.txt`, `SOURCE_DATE_EPOCH` is the tagged commit's
-committer time, and the umask is 022. Set the umask **before** the checkout, since the wheel
-records the mode of each file it copies, and a umask of 027 changes the bytes.
+committer time, and the source tree is extracted from the commit under umask 022. The wheel
+records the mode of each file it copies, so a tree written under umask 027 changes the bytes.
 
 ```bash
 VERSION=0.9.1
 d=$(mktemp -d)
 (
+  set -euo pipefail
   umask 022
-  git clone --quiet --depth 1 --branch "v$VERSION" https://github.com/TadMSTR/agent-bus "$d/src"
-  cd "$d/src"
-  SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) uv build --wheel \
+  git clone --quiet --depth 1 --branch "v$VERSION" https://github.com/TadMSTR/agent-bus "$d/repo"
+  cd "$d/repo"
+  mkdir "$d/src"
+  git archive HEAD | tar -x --no-same-permissions -C "$d/src"
+  SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) uv build "$d/src" --wheel \
     --build-constraints build-constraints.txt --require-hashes -o "$d/out"
 )
 sha256sum "$d"/out/*.whl   # equals the release's SHA256SUMS line

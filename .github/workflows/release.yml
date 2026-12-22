@@ -8,9 +8,12 @@ name: Release
 # Consumers pin the wheel by URL with its sha256 in their uv.lock (task-dispatcher's `bus`
 # extra is the first), so RENAMING AN ASSET, OR REBUILDING AN EXISTING RELEASE INTO DIFFERENT
 # BYTES, BREAKS EVERY CONSUMER'S LOCK. The wheel is reproducible from its tag: the backend is
-# hash-pinned (build-constraints.txt), SOURCE_DATE_EPOCH is the tagged commit's committer time
-# and the build runs under umask 022, because zip entries carry file modes. A re-run on an old
-# tag rebuilds the same bytes, and `attach` refuses to replace an asset whose checksum differs.
+# hash-pinned (build-constraints.txt), SOURCE_DATE_EPOCH is the tagged commit's committer time,
+# and the build reads a tree extracted from the commit under umask 022, never the checkout,
+# because zip entries carry file modes and the checkout's follow the runner's umask. A re-run on
+# an old tag rebuilds the same bytes, and `attach` refuses to replace an asset whose bytes
+# differ. That is this workflow's promise, not GitHub's: anyone with contents: write can still
+# replace an asset by hand, and a consumer's lock then fails the install.
 # Releases before v0.9.1 have no assets, and nothing backfills them.
 #
 # THE RELEASE IS AUTHORED, NOT CREATED HERE. githost-mcp's `release` tool pushes the tag and
@@ -29,6 +32,12 @@ on:
 permissions:
   contents: read
 
+# One run per tag at a time. attach compares before it uploads, and two runs for one tag (a
+# tag deleted and re-pushed while the first waits) could otherwise both see no asset.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Build the wheel
@@ -46,6 +55,9 @@ jobs:
         with:
           # The version ci.yml pins. Move it there and here together.
           version: "0.13.4"
+          # sha256 of uv-x86_64-unknown-linux-gnu.tar.gz 0.13.4. Without it setup-uv checks the
+          # download against a manifest it fetches at run time. Move it with `version`.
+          checksum: "2b428396f12572d4429cf210ca234dd599a33b3af0958a4d5ed569d63e3f344f"
           # No Actions cache on the release path. The default ("auto") restores a cache that
           # PR runs also write, and saves one back. The release builds from the network,
           # through the hashes in build-constraints.txt and uv.lock.
@@ -59,9 +71,15 @@ jobs:
         run: |
           set -euo pipefail
           umask 022
+          # Not the checkout: its files were written in an earlier step, under the runner's
+          # umask, and the wheel records each file's mode. A tree extracted here takes 0644 and
+          # 0755 whatever that umask was.
+          src="$RUNNER_TEMP/src"
+          mkdir "$src"
+          git archive HEAD | tar -x --no-same-permissions -C "$src"
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           export SOURCE_DATE_EPOCH
-          uv build --wheel --build-constraints build-constraints.txt --require-hashes -o dist
+          uv build "$src" --wheel --build-constraints build-constraints.txt --require-hashes -o dist
           cd dist
           # uv writes a .gitignore into its output directory. It isn't an asset, and verify
           # accepts exactly the contracted files.
@@ -76,7 +94,10 @@ jobs:
 
   # BETWEEN BUILD AND ATTACH, DELIBERATELY. The job that attaches is not the job that built,
   # and it trusts a downloaded artifact. This one checks that artifact against the tag before
-  # anything is published: the checksum, the version, and the same two installs ci.yml runs.
+  # anything is published: the version and the same two installs ci.yml runs. SHA256SUMS comes
+  # in the same artifact, so its check catches an accidental change, not a deliberate one. What
+  # ties the bytes to the tag is an independent rebuild (README "Pinning the client from a
+  # release").
   verify:
     name: Verify the wheel against the tag
     runs-on: ubuntu-latest
@@ -93,6 +114,7 @@ jobs:
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           version: "0.13.4"
+          checksum: "2b428396f12572d4429cf210ca234dd599a33b3af0958a4d5ed569d63e3f344f" # as in build
           enable-cache: false # as in build
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
