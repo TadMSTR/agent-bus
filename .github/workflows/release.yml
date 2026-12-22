@@ -59,6 +59,9 @@ jobs:
           export SOURCE_DATE_EPOCH
           uv build --wheel --build-constraints build-constraints.txt --require-hashes -o dist
           cd dist
+          # uv writes a .gitignore into its output directory. It isn't an asset, and verify
+          # accepts exactly the contracted files.
+          rm -f .gitignore
           sha256sum agent_bus-*.whl > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
